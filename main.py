@@ -3,6 +3,7 @@ import json
 import random
 import numpy as np
 from contextlib import contextmanager, asynccontextmanager
+from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple, Generator
 from pydantic import BaseModel
 from fastapi import FastAPI, HTTPException, Depends
@@ -152,16 +153,19 @@ def init_db() -> None:
             )
         """)
 
-        # Match records — tick + final state persisted on completion
+        # Match records — full lifecycle: pending → in_progress → completed
         db.execute("""
             CREATE TABLE IF NOT EXISTS matches (
-                id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                home        TEXT    NOT NULL,
-                away        TEXT    NOT NULL,
-                tick        INTEGER DEFAULT 0,
-                home_score  INTEGER DEFAULT 0,
-                away_score  INTEGER DEFAULT 0,
-                state       TEXT
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                home         TEXT    NOT NULL,
+                away         TEXT    NOT NULL,
+                status       TEXT    NOT NULL DEFAULT 'pending',
+                tick         INTEGER DEFAULT 0,
+                home_score   INTEGER DEFAULT 0,
+                away_score   INTEGER DEFAULT 0,
+                state        TEXT,
+                started_at   TEXT,
+                completed_at TEXT
             )
         """)
 
@@ -589,6 +593,12 @@ async def lifespan(app: FastAPI):
     Replaces the deprecated @app.on_event('startup') pattern.
     """
     init_db()
+    # Any match still marked 'in_progress' at startup was orphaned by a crash.
+    # Mark them 'crashed' so operators/dashboards can surface them clearly.
+    with get_db() as db:
+        db.execute(
+            "UPDATE matches SET status='crashed' WHERE status='in_progress'"
+        )
     yield
 
 
@@ -662,12 +672,12 @@ def create_match(
     db: sqlite3.Connection = Depends(db_dep),
 ):
     cursor   = db.execute(
-        "INSERT INTO matches (home, away) VALUES (?, ?)",
+        "INSERT INTO matches (home, away, status) VALUES (?, ?, 'pending')",
         (home_club, away_club),
     )
     match_id = cursor.lastrowid   # safe: DB autoincrement, no global counter
     sims[match_id] = SoccerSim()
-    return {"match_id": match_id}
+    return {"match_id": match_id, "status": "pending"}
 
 
 @app.post("/match/{match_id}/assign")
@@ -718,23 +728,41 @@ def get_state(match_id: int, db: sqlite3.Connection = Depends(db_dep)):
             for p in all_players
         }
 
+    # Mark match as in_progress on the very first tick (tick was 0 before apply)
+    if sim.tick == 0:
+        db.execute(
+            "UPDATE matches SET status='in_progress', started_at=? WHERE id=?",
+            (datetime.now(timezone.utc).isoformat(), match_id),
+        )
+
     done, tick_events = sim.apply_actions()
     state = sim.get_state()
 
+    # Always persist current tick to DB so a crash mid-match is recoverable
+    db.execute(
+        "UPDATE matches SET tick=?, home_score=?, away_score=? WHERE id=?",
+        (
+            state["tick"],
+            state["scores"]["home"],
+            state["scores"]["away"],
+            match_id,
+        ),
+    )
+
     if done:
-        # Persist final state + scores to DB
+        # Write final snapshot + mark completed
         db.execute(
-            "UPDATE matches SET tick=?, home_score=?, away_score=?, state=? WHERE id=?",
+            """UPDATE matches
+               SET status='completed', state=?, completed_at=?
+               WHERE id=?""",
             (
-                state["tick"],
-                state["scores"]["home"],
-                state["scores"]["away"],
                 json.dumps(state),
+                datetime.now(timezone.utc).isoformat(),
                 match_id,
             ),
         )
 
-        # ← THE REP ENGINE: awards rep/stats for every mapped agent
+        # THE REP ENGINE: awards rep/stats for every mapped agent
         rep_report = _apply_rep_and_stats(db, match_id, sim)
 
         del sims[match_id]
@@ -750,6 +778,60 @@ def submit_action(match_id: int, player_id: str, action: Action):
         raise HTTPException(404, "Match not found")
     sims[match_id].actions[player_id] = action
     return {"status": "action_received"}
+
+
+@app.get("/matches")
+def list_matches(
+    status: Optional[str] = None,
+    db: sqlite3.Connection = Depends(db_dep),
+):
+    """
+    List all matches. Optionally filter by status: pending | in_progress | completed.
+    Useful for dashboards, schedulers, and detecting orphaned in_progress matches
+    after a server restart.
+    """
+    if status:
+        rows = db.execute(
+            """SELECT id, home, away, status, tick, home_score, away_score,
+                      started_at, completed_at
+               FROM matches WHERE status=? ORDER BY id DESC""",
+            (status,),
+        ).fetchall()
+    else:
+        rows = db.execute(
+            """SELECT id, home, away, status, tick, home_score, away_score,
+                      started_at, completed_at
+               FROM matches ORDER BY id DESC""",
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.get("/match/{match_id}")
+def get_match(match_id: int, db: sqlite3.Connection = Depends(db_dep)):
+    """
+    Retrieve a single match record by ID.
+
+    - For completed matches: returns the persisted final state + scores.
+    - For in_progress matches: returns current DB tick/scores (updated every tick).
+    - For pending matches: returns metadata only, no state yet.
+
+    This endpoint works even after a server restart — unlike /match/{id}/state
+    which requires the sim to still be in memory.
+    """
+    row = db.execute(
+        """SELECT id, home, away, status, tick, home_score, away_score,
+                  state, started_at, completed_at
+           FROM matches WHERE id=?""",
+        (match_id,),
+    ).fetchone()
+    if not row:
+        raise HTTPException(404, "Match not found")
+
+    result = dict(row)
+    # Parse stored JSON state back to dict for completed matches
+    if result["state"]:
+        result["state"] = json.loads(result["state"])
+    return result
 
 
 @app.get("/agent/{agent_id}/stats")
