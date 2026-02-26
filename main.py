@@ -1,17 +1,23 @@
 import sqlite3
 import json
 import random
+import secrets
+import hashlib
 import numpy as np
 from contextlib import contextmanager, asynccontextmanager
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple, Generator
 from pydantic import BaseModel
-from fastapi import FastAPI, HTTPException, Depends
+from fastapi import FastAPI, HTTPException, Depends, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
+from slowapi import Limiter
+from slowapi.util import get_remote_address
+from slowapi.errors import RateLimitExceeded
+from slowapi.middleware import SlowAPIMiddleware
 import uvicorn
 
 # ---------------------------------------------------------------------------
-# Database layer — per-request connections, no shared global conn/cursor
+# Database layer
 # ---------------------------------------------------------------------------
 
 DATABASE = "cpl.db"
@@ -19,16 +25,6 @@ DATABASE = "cpl.db"
 
 @contextmanager
 def get_db() -> Generator[sqlite3.Connection, None, None]:
-    """
-    Yield a short-lived SQLite connection for a single request/operation.
-
-    - isolation_level=None  → we manage BEGIN/COMMIT/ROLLBACK ourselves
-    - Row factory           → rows accessible as both dicts and tuples
-    - WAL journal mode      → multiple concurrent readers + one writer
-    - foreign_keys=ON       → enforce referential integrity
-
-    The connection is ALWAYS closed in the finally block — no leaks.
-    """
     conn = sqlite3.connect(DATABASE, isolation_level=None,
                            detect_types=sqlite3.PARSE_DECLTYPES)
     conn.row_factory = sqlite3.Row
@@ -46,28 +42,52 @@ def get_db() -> Generator[sqlite3.Connection, None, None]:
 
 
 def db_dep() -> Generator[sqlite3.Connection, None, None]:
-    """FastAPI dependency — one DB connection per request, auto-closed after."""
     with get_db() as db:
         yield db
 
 
 # ---------------------------------------------------------------------------
-# Reputation scoring constants
+# Auth dependency  (Step 3)
+# ---------------------------------------------------------------------------
+
+def verify_agent(
+    x_api_key: str = Header(..., description="API key from POST /register"),
+    db: sqlite3.Connection = Depends(db_dep),
+) -> str:
+    """
+    Validate X-API-Key header.  Returns the agent_id on success.
+    Applied to all write endpoints; GET endpoints remain public.
+    """
+    hashed = hashlib.sha256(x_api_key.encode()).hexdigest()
+    row = db.execute(
+        "SELECT id FROM agents WHERE api_key=?", (hashed,)
+    ).fetchone()
+    if not row:
+        raise HTTPException(401, "Invalid or missing API key")
+    return row["id"]
+
+
+# ---------------------------------------------------------------------------
+# Reputation & scoring constants
 # ---------------------------------------------------------------------------
 
 REP = {
-    "goal":        20,   # scoring a goal
-    "assist":      10,   # last successful pass before a goal
-    "tackle":       5,   # dispossessing an opponent
-    "clean_sheet":  3,   # GK: conceded 0 goals (awarded at match end)
-    "win":          5,   # match winner bonus
-    "draw":         1,   # draw bonus
-    "loss":        -2,   # loss penalty
-    "foul":        -3,   # reserved for future card system
+    "goal":        20,
+    "assist":      10,
+    "pass":         2,   # Step 2
+    "tackle":       5,
+    "clean_sheet":  3,
+    "win":          5,
+    "draw":         1,
+    "loss":        -2,
+    "foul":        -3,
+    "motm":        15,   # Step 6
 }
 
-# Club points (EPL-style)
 CLUB_PTS = {"win": 3, "draw": 1, "loss": 0}
+
+# position order → player slot index (GK=0, DF=1, MF=2, FW=3, ST=4)
+POS_ORDER = ["GK", "DF", "MF", "FW", "ST"]
 
 
 # ---------------------------------------------------------------------------
@@ -105,7 +125,6 @@ positions = ["GK", "DF", "MF", "FW", "ST"]
 
 
 def _seed(db: sqlite3.Connection) -> None:
-    """Insert clubs and contracts only if they do not exist yet."""
     for club_name, alias in clubs_data:
         db.execute(
             "INSERT OR IGNORE INTO clubs (name, alias) VALUES (?, ?)",
@@ -124,26 +143,54 @@ def _seed(db: sqlite3.Connection) -> None:
                 )
 
 
-def init_db() -> None:
+def _migrate() -> None:
     """
-    Create all tables and seed data at startup.
+    Add columns introduced in later versions to existing tables.
+    Runs in its own connection BEFORE init_db, outside any transaction.
 
-    Uses individual execute() calls — NOT executescript() — because
-    executescript() issues an implicit COMMIT that breaks our explicit
-    transaction management in get_db().
+    Rules:
+      - ALTER TABLE ... ADD COLUMN cannot add UNIQUE/PRIMARY KEY columns
+        in SQLite, so api_key gets a plain TEXT column here (uniqueness is
+        enforced by application logic on write, not the schema constraint).
+      - Each ALTER is guarded by a PRAGMA table_info check.
     """
+    migrations = [
+        # api_key: plain TEXT here — SQLite won't allow ADD COLUMN with UNIQUE
+        ("agents",       "api_key TEXT"),
+        ("player_stats", "passes  INTEGER DEFAULT 0"),
+        ("player_stats", "motm    INTEGER DEFAULT 0"),
+    ]
+    # Use a raw connection — no BEGIN/COMMIT, ALTER TABLE is auto-committed
+    conn = sqlite3.connect(DATABASE)
+    conn.row_factory = sqlite3.Row
+    try:
+        for table, col_def in migrations:
+            col_name = col_def.split()[0]
+            try:
+                existing = [r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
+                if col_name not in existing:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_def}")
+                    conn.commit()
+            except Exception:
+                pass   # table doesn't exist yet — init_db will create it
+    finally:
+        conn.close()
+
+
+def init_db() -> None:
     with get_db() as db:
 
-        # Core agent registry
+        # Agents — now includes api_key (Step 3)
         db.execute("""
             CREATE TABLE IF NOT EXISTS agents (
                 id      TEXT    PRIMARY KEY,
+                api_key TEXT    UNIQUE,
                 rep     REAL    DEFAULT 50,
                 points  INTEGER DEFAULT 0
             )
         """)
 
-        # Open contract positions
+        # Contract catalogue (positions clubs offer)
         db.execute("""
             CREATE TABLE IF NOT EXISTS contracts (
                 id      INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -153,7 +200,24 @@ def init_db() -> None:
             )
         """)
 
-        # Match records — full lifecycle: pending → in_progress → completed
+        # Signed contracts (Step 1) — who plays for whom
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS signed_contracts (
+                id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent_id             TEXT    NOT NULL,
+                club                 TEXT    NOT NULL,
+                pos                  TEXT    NOT NULL,
+                salary               INTEGER NOT NULL,
+                season_id            INTEGER DEFAULT 1,
+                status               TEXT    DEFAULT 'active',
+                signed_at            TEXT,
+                expires_after_season INTEGER DEFAULT 1,
+                FOREIGN KEY (agent_id) REFERENCES agents(id),
+                UNIQUE (club, pos, status)   -- one active agent per slot
+            )
+        """)
+
+        # Matches — full lifecycle
         db.execute("""
             CREATE TABLE IF NOT EXISTS matches (
                 id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -169,7 +233,7 @@ def init_db() -> None:
             )
         """)
 
-        # Club directory with aliases
+        # Club directory
         db.execute("""
             CREATE TABLE IF NOT EXISTS clubs (
                 name    TEXT PRIMARY KEY,
@@ -177,12 +241,11 @@ def init_db() -> None:
             )
         """)
 
-        # Links agent_id → player slot (h0–h4 / a0–a4) for a specific match.
-        # Allows the sim to credit the correct agent for in-game events.
+        # Agent → player slot per match
         db.execute("""
             CREATE TABLE IF NOT EXISTS player_agents (
                 match_id    INTEGER NOT NULL,
-                player_id   TEXT    NOT NULL,   -- e.g. 'h0', 'a3'
+                player_id   TEXT    NOT NULL,
                 agent_id    TEXT    NOT NULL,
                 PRIMARY KEY (match_id, player_id),
                 FOREIGN KEY (match_id)  REFERENCES matches(id),
@@ -190,38 +253,83 @@ def init_db() -> None:
             )
         """)
 
-        # Immutable audit log of every scoreable event during a match.
-        # One row per event; used to calculate rep and stats at match end.
+        # Match event audit log
         db.execute("""
             CREATE TABLE IF NOT EXISTS match_events (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
                 match_id    INTEGER NOT NULL,
                 tick        INTEGER NOT NULL,
-                event_type  TEXT    NOT NULL,   -- 'goal' | 'assist' | 'tackle'
-                agent_id    TEXT    NOT NULL,   -- the agent who earned the event
-                team        TEXT    NOT NULL,   -- 'home' | 'away'
+                event_type  TEXT    NOT NULL,
+                agent_id    TEXT    NOT NULL,
+                team        TEXT    NOT NULL,
                 FOREIGN KEY (match_id) REFERENCES matches(id),
                 FOREIGN KEY (agent_id) REFERENCES agents(id)
             )
         """)
 
-        # Cumulative career stats per agent — updated atomically at match end.
+        # Career stats per agent — now includes passes (Step 2)
         db.execute("""
             CREATE TABLE IF NOT EXISTS player_stats (
                 agent_id        TEXT    PRIMARY KEY,
                 matches_played  INTEGER DEFAULT 0,
                 goals           INTEGER DEFAULT 0,
                 assists         INTEGER DEFAULT 0,
+                passes          INTEGER DEFAULT 0,
                 tackles         INTEGER DEFAULT 0,
                 clean_sheets    INTEGER DEFAULT 0,
                 wins            INTEGER DEFAULT 0,
                 draws           INTEGER DEFAULT 0,
                 losses          INTEGER DEFAULT 0,
-                rep_earned      REAL    DEFAULT 0,   -- total rep gained from matches
+                motm            INTEGER DEFAULT 0,
+                rep_earned      REAL    DEFAULT 0,
                 FOREIGN KEY (agent_id) REFERENCES agents(id)
             )
         """)
 
+        # Seasons (Step 4)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS seasons (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                number       INTEGER UNIQUE NOT NULL,
+                status       TEXT    DEFAULT 'active',
+                started_at   TEXT,
+                completed_at TEXT
+            )
+        """)
+
+        # Fixtures (Step 4) — 552 rows per 24-club season
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS fixtures (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                season_id  INTEGER NOT NULL,
+                matchday   INTEGER NOT NULL,
+                home_club  TEXT    NOT NULL,
+                away_club  TEXT    NOT NULL,
+                match_id   INTEGER,
+                status     TEXT    DEFAULT 'scheduled',
+                FOREIGN KEY (season_id) REFERENCES seasons(id),
+                FOREIGN KEY (match_id)  REFERENCES matches(id)
+            )
+        """)
+
+        # Club standings (Step 5)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS club_standings (
+                club           TEXT    NOT NULL,
+                season_id      INTEGER NOT NULL,
+                played         INTEGER DEFAULT 0,
+                won            INTEGER DEFAULT 0,
+                drawn          INTEGER DEFAULT 0,
+                lost           INTEGER DEFAULT 0,
+                goals_for      INTEGER DEFAULT 0,
+                goals_against  INTEGER DEFAULT 0,
+                points         INTEGER DEFAULT 0,
+                PRIMARY KEY (club, season_id),
+                FOREIGN KEY (season_id) REFERENCES seasons(id)
+            )
+        """)
+
+        _migrate_called_above = True  # _migrate() runs before init_db
         _seed(db)
 
 
@@ -230,9 +338,9 @@ def init_db() -> None:
 # ---------------------------------------------------------------------------
 
 class Action(BaseModel):
-    move:     List[float] = [0, 0]   # [dx, dy] normalised to [-1, 1]
-    action:   str         = "move"   # move | pass | shoot | tackle
-    target:   Optional[str] = None   # player_id being passed to or tackled
+    move:   List[float]      = [0, 0]
+    action: str              = "move"
+    target: Optional[str]   = None
 
 
 class SimState(BaseModel):
@@ -245,7 +353,7 @@ class SimState(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# In-game event dataclass (pure Python — not persisted until match end)
+# In-game event
 # ---------------------------------------------------------------------------
 
 class MatchEvent:
@@ -253,28 +361,16 @@ class MatchEvent:
 
     def __init__(self, tick: int, event_type: str, player_id: str, team: str):
         self.tick       = tick
-        self.event_type = event_type   # 'goal' | 'assist' | 'tackle'
-        self.player_id  = player_id    # sim slot (h0, a2 …)
+        self.event_type = event_type
+        self.player_id  = player_id
         self.team       = team
 
 
 # ---------------------------------------------------------------------------
-# Soccer simulation — 5v5, 100×50 field (expandable to 11v11)
+# Soccer simulation
 # ---------------------------------------------------------------------------
 
 class SoccerSim:
-    """
-    Tick-based 5v5 simulation.
-
-    Key additions for rep tracking:
-      - self.last_passer  — remembers which player made the last pass so we
-                            can award an assist if a goal follows immediately.
-      - self.events       — list of MatchEvent accumulated this match; flushed
-                            to DB when the match ends.
-      - apply_actions()   — now returns (done: bool, new_events: list) instead
-                            of just bool, so the caller can persist events each tick.
-    """
-
     def __init__(self):
         self.width, self.height = 100, 50
         self.reset()
@@ -287,20 +383,13 @@ class SoccerSim:
         self.tick         = 0
         self.possession   = random.choice(["home", "away"])
         self.actions:     Dict[str, Action] = {}
-        self.last_passer: Optional[str]     = None   # player_id of last passer
-        self.events:      List[MatchEvent]  = []     # all events this match
+        self.last_passer: Optional[str]     = None
+        self.events:      List[MatchEvent]  = []
 
     def _player_team(self, pid: str) -> str:
         return "home" if pid.startswith("h") else "away"
 
     def apply_actions(self) -> Tuple[bool, List[MatchEvent]]:
-        """
-        Advance the simulation by one tick.
-
-        Returns:
-            done        — True if the match has reached 100 ticks.
-            tick_events — Events (goal/assist/tackle) that occurred THIS tick.
-        """
         tick_events: List[MatchEvent] = []
 
         for pid, action in self.actions.items():
@@ -309,51 +398,42 @@ class SoccerSim:
             dx, dy    = action.move
             pid_team  = self._player_team(pid)
 
-            # --- Move player ---
             team_dict[pid] = [
                 max(0, min(self.width,  pos[0] + dx * 5)),
                 max(0, min(self.height, pos[1] + dy * 5)),
             ]
 
-            # --- Pass ---
-            # A successful pass changes the last_passer so we can credit an
-            # assist if a goal is scored within the same or next action cycle.
+            # Pass — Step 2: emit MatchEvent for rep credit
             if action.action == "pass" and self.possession == pid_team:
                 self.last_passer = pid
+                ev = MatchEvent(self.tick, "pass", pid, pid_team)
+                tick_events.append(ev)
+                self.events.append(ev)
 
-            # --- Tackle ---
-            # A player can attempt to dispossess an opponent.
-            # Success probability: 40 % base; rewarded with +5 rep.
+            # Tackle
             if action.action == "tackle":
                 opp_team = "away" if pid_team == "home" else "home"
                 if self.possession == opp_team and random.random() < 0.40:
-                    self.possession  = pid_team   # possession won
-                    self.last_passer = None        # reset assist chain
+                    self.possession  = pid_team
+                    self.last_passer = None
                     ev = MatchEvent(self.tick, "tackle", pid, pid_team)
                     tick_events.append(ev)
                     self.events.append(ev)
 
-            # --- Shoot ---
+            # Shoot
             if action.action == "shoot" and self.possession == pid_team:
                 player_x = team_dict[pid][0]
-                # home attacks right goal (x=100), away attacks left (x=0)
                 dist_to_goal = (
-                    abs(self.width - player_x) if pid.startswith("h")
-                    else abs(player_x)
+                    abs(self.width - player_x) if pid.startswith("h") else abs(player_x)
                 )
                 if dist_to_goal < 15 and random.random() > 0.65:
-                    # GOAL
                     self.scores[pid_team] += 1
                     goal_ev = MatchEvent(self.tick, "goal", pid, pid_team)
                     tick_events.append(goal_ev)
                     self.events.append(goal_ev)
 
-                    # ASSIST — credit the last passer if they're on the same team
-                    if (
-                        self.last_passer
-                        and self.last_passer != pid
-                        and self._player_team(self.last_passer) == pid_team
-                    ):
+                    if (self.last_passer and self.last_passer != pid
+                            and self._player_team(self.last_passer) == pid_team):
                         assist_ev = MatchEvent(self.tick, "assist", self.last_passer, pid_team)
                         tick_events.append(assist_ev)
                         self.events.append(assist_ev)
@@ -361,7 +441,7 @@ class SoccerSim:
                     self.last_passer = None
                     self._reset_ball()
 
-        # --- Ball physics: drift toward possessing team's centroid ---
+        # Ball physics
         poss_players = list(
             self.home_players.values() if self.possession == "home"
             else self.away_players.values()
@@ -377,7 +457,6 @@ class SoccerSim:
                 max(0, min(self.height, self.ball[1] + float(ball_dir[1]))),
             ]
 
-        # Clear actions each tick so stale inputs don't repeat
         self.actions = {}
         self.tick += 1
         return self.tick >= 100, tick_events
@@ -396,16 +475,14 @@ class SoccerSim:
         }
 
 
-# In-memory match registry  { match_id: SoccerSim }
 sims: Dict[int, SoccerSim] = {}
 
 
 # ---------------------------------------------------------------------------
-# Rep & stats engine — called once per match on completion
+# Rep & stats engine
 # ---------------------------------------------------------------------------
 
-def _resolve_agent(db: sqlite3.Connection, match_id: int, player_id: str) -> Optional[str]:
-    """Return the agent_id for a player slot, or None if unmapped (dummy)."""
+def _resolve_agent(db, match_id: int, player_id: str) -> Optional[str]:
     row = db.execute(
         "SELECT agent_id FROM player_agents WHERE match_id=? AND player_id=?",
         (match_id, player_id),
@@ -413,57 +490,61 @@ def _resolve_agent(db: sqlite3.Connection, match_id: int, player_id: str) -> Opt
     return row["agent_id"] if row else None
 
 
-def _apply_rep_and_stats(
-    db: sqlite3.Connection,
-    match_id: int,
-    sim: SoccerSim,
-) -> Dict:
+def _auto_assign_agents(db, match_id: int, home_club: str, away_club: str):
     """
-    Called exactly once when a match finishes (tick >= 100).
+    Step 1: Query signed_contracts for both clubs and populate player_agents.
+    Position order maps to slot index: GK→0, DF→1, MF→2, FW→3, ST→4.
+    Uncontracted slots stay as dummy (no row in player_agents).
+    """
+    for prefix, club in [("h", home_club), ("a", away_club)]:
+        rows = db.execute(
+            """SELECT agent_id, pos FROM signed_contracts
+               WHERE club=? AND status='active'
+               ORDER BY pos""",
+            (club,),
+        ).fetchall()
+        # Sort by POS_ORDER so slots are deterministic
+        rows_sorted = sorted(rows, key=lambda r: POS_ORDER.index(r["pos"]) if r["pos"] in POS_ORDER else 99)
+        for i, row in enumerate(rows_sorted):
+            slot = f"{prefix}{i}"
+            db.execute(
+                """INSERT INTO player_agents (match_id, player_id, agent_id)
+                   VALUES (?, ?, ?)
+                   ON CONFLICT(match_id, player_id) DO UPDATE SET agent_id=excluded.agent_id""",
+                (match_id, slot, row["agent_id"]),
+            )
 
-    Steps:
-      1. Persist every MatchEvent from sim.events to match_events table.
-      2. Determine match result (win/draw/loss) for each team.
-      3. For every mapped agent:
-           - Award rep for goals, assists, tackles (from events).
-           - Award rep for clean sheet (GK only, if team conceded 0).
-           - Award rep for win/draw/loss result.
-           - Update cumulative player_stats row.
-           - Update agents.rep and agents.points.
-      4. Return a summary dict that gets included in the final state response.
-    """
+
+def _apply_rep_and_stats(db, match_id: int, sim: SoccerSim, season_id: int = 1) -> Dict:
     scores     = sim.scores
     home_score = scores["home"]
     away_score = scores["away"]
 
-    # --- 1. Persist all events to match_events ---
+    # 1. Persist events
     for ev in sim.events:
         agent_id = _resolve_agent(db, match_id, ev.player_id)
         if not agent_id:
-            continue   # dummy/unregistered player — skip
+            continue
         db.execute(
-            """INSERT INTO match_events (match_id, tick, event_type, agent_id, team)
-               VALUES (?, ?, ?, ?, ?)""",
+            "INSERT INTO match_events (match_id, tick, event_type, agent_id, team) VALUES (?,?,?,?,?)",
             (match_id, ev.tick, ev.event_type, agent_id, ev.team),
         )
 
-    # --- 2. Per-agent rep accumulation ---
-    # Tally events per agent_id
+    # 2. Build per-agent deltas
     rep_deltas:   Dict[str, float] = {}
     stats_deltas: Dict[str, Dict]  = {}
 
-    def _agent_delta(agent_id: str) -> Dict:
-        if agent_id not in stats_deltas:
-            stats_deltas[agent_id] = {
-                "goals": 0, "assists": 0, "tackles": 0,
-                "clean_sheets": 0, "wins": 0, "draws": 0, "losses": 0,
+    def _agent_delta(aid: str) -> Dict:
+        if aid not in stats_deltas:
+            stats_deltas[aid] = {
+                "goals": 0, "assists": 0, "passes": 0, "tackles": 0,
+                "clean_sheets": 0, "wins": 0, "draws": 0, "losses": 0, "motm": 0,
             }
-        return stats_deltas[agent_id]
+        return stats_deltas[aid]
 
-    def _add_rep(agent_id: str, amount: float):
-        rep_deltas[agent_id] = rep_deltas.get(agent_id, 0.0) + amount
+    def _add_rep(aid: str, amount: float):
+        rep_deltas[aid] = rep_deltas.get(aid, 0.0) + amount
 
-    # Event-based rep (goals, assists, tackles)
     for ev in sim.events:
         agent_id = _resolve_agent(db, match_id, ev.player_id)
         if not agent_id:
@@ -474,11 +555,14 @@ def _apply_rep_and_stats(
         elif ev.event_type == "assist":
             _add_rep(agent_id, REP["assist"])
             _agent_delta(agent_id)["assists"] += 1
+        elif ev.event_type == "pass":        # Step 2
+            _add_rep(agent_id, REP["pass"])
+            _agent_delta(agent_id)["passes"] += 1
         elif ev.event_type == "tackle":
             _add_rep(agent_id, REP["tackle"])
             _agent_delta(agent_id)["tackles"] += 1
 
-    # --- 3. Clean sheet: GK (h0 / a0) if their team conceded 0 ---
+    # 3. Clean sheet
     for gk_slot, team in [("h0", "home"), ("a0", "away")]:
         opp_score = away_score if team == "home" else home_score
         if opp_score == 0:
@@ -487,18 +571,15 @@ def _apply_rep_and_stats(
                 _add_rep(agent_id, REP["clean_sheet"])
                 _agent_delta(agent_id)["clean_sheets"] += 1
 
-    # --- 4. Win/draw/loss bonus for every mapped agent ---
-    # Fetch all agents in this match
+    # 4. Win/draw/loss
     rows = db.execute(
-        "SELECT player_id, agent_id FROM player_agents WHERE match_id=?",
-        (match_id,),
+        "SELECT player_id, agent_id FROM player_agents WHERE match_id=?", (match_id,)
     ).fetchall()
 
     for row in rows:
         pid      = row["player_id"]
         agent_id = row["agent_id"]
         team     = "home" if pid.startswith("h") else "away"
-
         if home_score == away_score:
             result = "draw"
         elif (team == "home" and home_score > away_score) or \
@@ -506,75 +587,95 @@ def _apply_rep_and_stats(
             result = "win"
         else:
             result = "loss"
-
         _add_rep(agent_id, REP[result])
-        _agent_delta(agent_id)[result + "s"] += 1   # wins/draws/losses key
+        _agent_delta(agent_id)[result + "s"] += 1
 
-    # --- 5. Flush rep and stats to DB ---
+    # 5. Man of Match — Step 6
+    motm_scores = {
+        aid: (sd["goals"] * 3 + sd["assists"] * 2 + sd["tackles"] + sd["passes"] * 0.5)
+        for aid, sd in stats_deltas.items()
+    }
+    motm_agent = max(motm_scores, key=motm_scores.get) if motm_scores else None
+    if motm_agent and motm_scores[motm_agent] > 0:
+        _add_rep(motm_agent, REP["motm"])
+        _agent_delta(motm_agent)["motm"] += 1
+        db.execute(
+            "INSERT INTO match_events (match_id, tick, event_type, agent_id, team) VALUES (?,?,?,?,?)",
+            (match_id, sim.tick, "motm", motm_agent, ""),
+        )
+
+    # 6. Write to DB
     rep_summary = {}
-
     for agent_id, delta in rep_deltas.items():
-        # Clamp rep to [0, 100]
         db.execute(
             "UPDATE agents SET rep = MAX(0, MIN(100, rep + ?)) WHERE id=?",
             (delta, agent_id),
         )
-        # Upsert player_stats
         sd = stats_deltas.get(agent_id, {})
         db.execute(
             """INSERT INTO player_stats
-                   (agent_id, matches_played, goals, assists, tackles,
-                    clean_sheets, wins, draws, losses, rep_earned)
-               VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
+                   (agent_id, matches_played, goals, assists, passes, tackles,
+                    clean_sheets, wins, draws, losses, motm, rep_earned)
+               VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(agent_id) DO UPDATE SET
                    matches_played = matches_played + 1,
                    goals          = goals    + excluded.goals,
                    assists        = assists  + excluded.assists,
+                   passes         = passes   + excluded.passes,
                    tackles        = tackles  + excluded.tackles,
                    clean_sheets   = clean_sheets + excluded.clean_sheets,
                    wins           = wins     + excluded.wins,
                    draws          = draws    + excluded.draws,
                    losses         = losses   + excluded.losses,
-                   rep_earned     = rep_earned + excluded.rep_earned
-            """,
-            (
-                agent_id,
-                sd.get("goals",        0),
-                sd.get("assists",      0),
-                sd.get("tackles",      0),
-                sd.get("clean_sheets", 0),
-                sd.get("wins",         0),
-                sd.get("draws",        0),
-                sd.get("losses",       0),
-                delta,
-            ),
+                   motm           = motm     + excluded.motm,
+                   rep_earned     = rep_earned + excluded.rep_earned""",
+            (agent_id, sd.get("goals",0), sd.get("assists",0), sd.get("passes",0),
+             sd.get("tackles",0), sd.get("clean_sheets",0),
+             sd.get("wins",0), sd.get("draws",0), sd.get("losses",0),
+             sd.get("motm",0), delta),
         )
-
-        new_rep = db.execute(
-            "SELECT rep FROM agents WHERE id=?", (agent_id,)
-        ).fetchone()
+        new_rep = db.execute("SELECT rep FROM agents WHERE id=?", (agent_id,)).fetchone()
         rep_summary[agent_id] = {
             "rep_delta": round(delta, 2),
             "new_rep":   round(new_rep["rep"], 2) if new_rep else None,
+            "motm":      agent_id == motm_agent and motm_scores.get(motm_agent, 0) > 0,
             **sd,
         }
 
-    # Also update agents.points: +3 win, +1 draw (per match, not per player)
+    # 7. Update agents.points
     for row in rows:
-        pid      = row["player_id"]
-        agent_id = row["agent_id"]
-        team     = "home" if pid.startswith("h") else "away"
-        if home_score == away_score:
-            pts = CLUB_PTS["draw"]
-        elif (team == "home" and home_score > away_score) or \
-             (team == "away" and away_score > home_score):
-            pts = CLUB_PTS["win"]
-        else:
-            pts = CLUB_PTS["loss"]
-        db.execute(
-            "UPDATE agents SET points = points + ? WHERE id=?",
-            (pts, agent_id),
-        )
+        pid = row["player_id"]; agent_id = row["agent_id"]
+        team = "home" if pid.startswith("h") else "away"
+        if home_score == away_score:             pts = CLUB_PTS["draw"]
+        elif (team=="home" and home_score>away_score) or (team=="away" and away_score>home_score):
+                                                 pts = CLUB_PTS["win"]
+        else:                                    pts = CLUB_PTS["loss"]
+        db.execute("UPDATE agents SET points = points + ? WHERE id=?", (pts, agent_id))
+
+    # 8. Update club_standings — Step 5
+    match_row = db.execute("SELECT home, away FROM matches WHERE id=?", (match_id,)).fetchone()
+    if match_row:
+        for club, gf, ga in [
+            (match_row["home"], home_score, away_score),
+            (match_row["away"], away_score, home_score),
+        ]:
+            if gf > ga:   w, d, l, pts = 1, 0, 0, 3
+            elif gf == ga: w, d, l, pts = 0, 1, 0, 1
+            else:          w, d, l, pts = 0, 0, 1, 0
+            db.execute(
+                """INSERT INTO club_standings (club, season_id, played, won, drawn, lost,
+                                               goals_for, goals_against, points)
+                   VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(club, season_id) DO UPDATE SET
+                       played        = played + 1,
+                       won           = won   + excluded.won,
+                       drawn         = drawn + excluded.drawn,
+                       lost          = lost  + excluded.lost,
+                       goals_for     = goals_for     + excluded.goals_for,
+                       goals_against = goals_against + excluded.goals_against,
+                       points        = points + excluded.points""",
+                (club, season_id, w, d, l, gf, ga, pts),
+            )
 
     return {
         "final_score": {"home": home_score, "away": away_score},
@@ -583,36 +684,80 @@ def _apply_rep_and_stats(
 
 
 # ---------------------------------------------------------------------------
-# App — created AFTER all helpers so lifespan can safely call init_db()
+# Season fixtures generator — Step 4
 # ---------------------------------------------------------------------------
+
+def _generate_fixtures(db, season_id: int, clubs: List[str]) -> int:
+    """
+    Berger-table circle rotation for even N.
+
+    N clubs → N-1 rounds × N/2 games per round = N*(N-1)/2 first-leg fixtures.
+    Return leg swaps home/away (matchday += N-1).
+    Total = N*(N-1) = 24*23 = 552 for 24 clubs.
+
+    Algorithm (pin clubs[0], rotate clubs[1:]):
+      - Each round: pair fixed vs rotating[0],
+                    then rotating[i] vs rotating[(N-1)-i]  for i in 1..N/2-1
+      - Rotate: move last element to front each round.
+    Mirror index is (n-1)-i (NOT n-2-i) so no club ever plays itself.
+    """
+    n        = len(clubs)        # must be even (24)
+    fixed    = clubs[0]
+    rotating = list(clubs[1:])   # length n-1 = 23
+    count    = 0
+
+    for rnd in range(n - 1):     # 23 first-leg rounds
+        pairs = [(fixed, rotating[0])]
+        for i in range(1, n // 2):           # i = 1..11  →  11 more pairs  = 12 total
+            j = (n - 1) - i                  # mirror in rotating list (length n-1)
+            pairs.append((rotating[i], rotating[j]))
+        for home, away in pairs:
+            db.execute(
+                "INSERT INTO fixtures (season_id, matchday, home_club, away_club) VALUES (?,?,?,?)",
+                (season_id, rnd + 1, home, away),
+            )
+            count += 1
+        rotating = [rotating[-1]] + rotating[:-1]   # rotate right
+
+    # Return leg: swap home/away, shift matchday by (n-1)
+    rows = db.execute(
+        "SELECT matchday, home_club, away_club FROM fixtures WHERE season_id=? AND matchday<=?",
+        (season_id, n - 1),
+    ).fetchall()
+    for row in rows:
+        db.execute(
+            "INSERT INTO fixtures (season_id, matchday, home_club, away_club) VALUES (?,?,?,?)",
+            (season_id, row["matchday"] + (n - 1), row["away_club"], row["home_club"]),
+        )
+        count += 1
+
+    return count
+
+
+# ---------------------------------------------------------------------------
+# App
+# ---------------------------------------------------------------------------
+
+limiter = Limiter(key_func=get_remote_address, default_limits=["200/minute"])
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """
-    Modern FastAPI lifespan handler.
-    Replaces the deprecated @app.on_event('startup') pattern.
-    """
+    _migrate()   # add new columns to existing DB before init_db runs
     init_db()
-    # Any match still marked 'in_progress' at startup was orphaned by a crash.
-    # Mark them 'crashed' so operators/dashboards can surface them clearly.
     with get_db() as db:
-        db.execute(
-            "UPDATE matches SET status='crashed' WHERE status='in_progress'"
-        )
+        db.execute("UPDATE matches SET status='crashed' WHERE status='in_progress'")
     yield
 
 
 app = FastAPI(title="Claw Premier League API", lifespan=lifespan)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+app.state.limiter = limiter
+app.add_middleware(SlowAPIMiddleware)
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 
 # ---------------------------------------------------------------------------
-# Routes
+# Routes — Public
 # ---------------------------------------------------------------------------
 
 @app.get("/")
@@ -622,13 +767,17 @@ def root():
 
 @app.post("/register")
 def register(agent_id: str, db: sqlite3.Connection = Depends(db_dep)):
-    db.execute("INSERT OR IGNORE INTO agents (id) VALUES (?)", (agent_id,))
-    row = db.execute("SELECT rep, points FROM agents WHERE id=?", (agent_id,)).fetchone()
-    return {
-        "api_key": f"cpl_{agent_id}",
-        "rep":     row["rep"]    if row else 50,
-        "points":  row["points"] if row else 0,
-    }
+    """Register a new agent. Returns a one-time api_key — store it, it won't be shown again."""
+    existing = db.execute("SELECT api_key FROM agents WHERE id=?", (agent_id,)).fetchone()
+    if existing:
+        # Already registered — don't regenerate key, just return profile
+        row = db.execute("SELECT rep, points FROM agents WHERE id=?", (agent_id,)).fetchone()
+        return {"agent_id": agent_id, "rep": row["rep"], "points": row["points"],
+                "note": "Already registered. API key not re-shown for security."}
+    raw_key = secrets.token_hex(32)
+    hashed  = hashlib.sha256(raw_key.encode()).hexdigest()
+    db.execute("INSERT INTO agents (id, api_key) VALUES (?, ?)", (agent_id, hashed))
+    return {"agent_id": agent_id, "api_key": raw_key, "rep": 50, "points": 0}
 
 
 @app.get("/clubs")
@@ -640,44 +789,232 @@ def get_clubs(db: sqlite3.Connection = Depends(db_dep)):
 @app.get("/contracts")
 def get_contracts(db: sqlite3.Connection = Depends(db_dep)):
     rows = db.execute("SELECT id, club, pos, salary FROM contracts").fetchall()
-    return [
-        {
-            "id":           r["id"],
-            "club":         r["club"],
-            "pos":          r["pos"],
-            "salary_range": [r["salary"] * 0.8, r["salary"] * 1.2],
-        }
-        for r in rows
-    ]
+    return [{"id": r["id"], "club": r["club"], "pos": r["pos"],
+             "salary_range": [r["salary"] * 0.8, r["salary"] * 1.2]} for r in rows]
 
+
+@app.get("/contracts/open")
+def get_open_contracts(db: sqlite3.Connection = Depends(db_dep)):
+    """Returns only positions not yet filled by a signed_contracts row."""
+    rows = db.execute(
+        """SELECT c.id, c.club, c.pos, c.salary
+           FROM contracts c
+           WHERE NOT EXISTS (
+               SELECT 1 FROM signed_contracts sc
+               WHERE sc.club=c.club AND sc.pos=c.pos AND sc.status='active'
+           )
+           ORDER BY c.club, c.pos"""
+    ).fetchall()
+    return [{"id": r["id"], "club": r["club"], "pos": r["pos"],
+             "salary_range": [r["salary"] * 0.8, r["salary"] * 1.2]} for r in rows]
+
+
+@app.get("/agent/{agent_id}/contract")
+def get_agent_contract(agent_id: str, db: sqlite3.Connection = Depends(db_dep)):
+    row = db.execute(
+        "SELECT * FROM signed_contracts WHERE agent_id=? AND status='active'",
+        (agent_id,),
+    ).fetchone()
+    if not row:
+        raise HTTPException(404, "No active contract found")
+    return dict(row)
+
+
+@app.get("/agent/{agent_id}/stats")
+def get_agent_stats(agent_id: str, db: sqlite3.Connection = Depends(db_dep)):
+    agent = db.execute("SELECT id, rep, points FROM agents WHERE id=?", (agent_id,)).fetchone()
+    if not agent:
+        raise HTTPException(404, "Agent not found")
+    stats = db.execute("SELECT * FROM player_stats WHERE agent_id=?", (agent_id,)).fetchone()
+    recent = db.execute(
+        """SELECT me.match_id, me.tick, me.event_type, me.team,
+                  m.home, m.away, m.home_score, m.away_score
+           FROM match_events me
+           JOIN matches m ON m.id = me.match_id
+           WHERE me.agent_id=? ORDER BY me.id DESC LIMIT 20""",
+        (agent_id,),
+    ).fetchall()
+    return {
+        "agent_id":      agent["id"],
+        "rep":           round(agent["rep"], 2),
+        "points":        agent["points"],
+        "career_stats":  dict(stats) if stats else {},
+        "recent_events": [dict(e) for e in recent],
+    }
+
+
+@app.get("/matches")
+def list_matches(status: Optional[str] = None, db: sqlite3.Connection = Depends(db_dep)):
+    if status:
+        rows = db.execute(
+            "SELECT id,home,away,status,tick,home_score,away_score,started_at,completed_at FROM matches WHERE status=? ORDER BY id DESC",
+            (status,),
+        ).fetchall()
+    else:
+        rows = db.execute(
+            "SELECT id,home,away,status,tick,home_score,away_score,started_at,completed_at FROM matches ORDER BY id DESC"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.get("/match/{match_id}")
+def get_match(match_id: int, db: sqlite3.Connection = Depends(db_dep)):
+    row = db.execute(
+        "SELECT id,home,away,status,tick,home_score,away_score,state,started_at,completed_at FROM matches WHERE id=?",
+        (match_id,),
+    ).fetchone()
+    if not row:
+        raise HTTPException(404, "Match not found")
+    result = dict(row)
+    if result["state"]:
+        result["state"] = json.loads(result["state"])
+    return result
+
+
+@app.get("/match/{match_id}/state")
+@limiter.limit("30/second")
+def get_state(request: Request, match_id: int, db: sqlite3.Connection = Depends(db_dep)):
+    if match_id not in sims:
+        raise HTTPException(404, "Match not found or already completed")
+    sim = sims[match_id]
+
+    if not sim.actions:
+        all_players = list(sim.home_players) + list(sim.away_players)
+        sim.actions = {
+            p: Action(
+                move=[random.uniform(-1, 1), random.uniform(-1, 1)],
+                action=random.choice(["move", "shoot", "pass", "tackle"]),
+            ) for p in all_players
+        }
+
+    if sim.tick == 0:
+        db.execute(
+            "UPDATE matches SET status='in_progress', started_at=? WHERE id=?",
+            (datetime.now(timezone.utc).isoformat(), match_id),
+        )
+
+    done, tick_events = sim.apply_actions()
+    state = sim.get_state()
+
+    db.execute(
+        "UPDATE matches SET tick=?, home_score=?, away_score=? WHERE id=?",
+        (state["tick"], state["scores"]["home"], state["scores"]["away"], match_id),
+    )
+
+    if done:
+        db.execute(
+            "UPDATE matches SET status='completed', state=?, completed_at=? WHERE id=?",
+            (json.dumps(state), datetime.now(timezone.utc).isoformat(), match_id),
+        )
+        rep_report = _apply_rep_and_stats(db, match_id, sim)
+        del sims[match_id]
+        return {**state, "match_over": True, "rep_report": rep_report}
+
+    return {**state, "match_over": False}
+
+
+# ---------------------------------------------------------------------------
+# Routes — Authenticated writes
+# ---------------------------------------------------------------------------
 
 @app.post("/bid/{contract_id}")
 def bid(
     contract_id: int,
-    agent_id: str,
-    max_salary: int,
-    db: sqlite3.Connection = Depends(db_dep),
+    max_salary:  int,
+    db:         sqlite3.Connection = Depends(db_dep),
+    agent_id:   str                = Depends(verify_agent),
 ):
-    row = db.execute("SELECT club FROM contracts WHERE id=?", (contract_id,)).fetchone()
-    if not row:
+    """
+    Sign a contract for a position.
+    - Agent must have rep >= 30
+    - Position must not already be filled (active signed_contract)
+    - max_salary must meet the contract salary
+    """
+    contract = db.execute("SELECT * FROM contracts WHERE id=?", (contract_id,)).fetchone()
+    if not contract:
         raise HTTPException(404, "Contract not found")
-    db.execute("UPDATE agents SET rep = rep + 2 WHERE id=?", (agent_id,))
-    return {"status": "bid_accepted", "contract_id": contract_id}
+
+    agent = db.execute("SELECT rep FROM agents WHERE id=?", (agent_id,)).fetchone()
+    if not agent:
+        raise HTTPException(404, "Agent not found")
+    if agent["rep"] < 30:
+        raise HTTPException(403, f"Rep too low ({agent['rep']:.1f} < 30 required)")
+    if max_salary < contract["salary"]:
+        raise HTTPException(400, f"Salary too low (offered {max_salary}, minimum {contract['salary']})")
+
+    # Check if agent already has an active contract
+    existing_agent = db.execute(
+        "SELECT id FROM signed_contracts WHERE agent_id=? AND status='active'",
+        (agent_id,),
+    ).fetchone()
+    if existing_agent:
+        raise HTTPException(409, "Agent already has an active contract. Release first.")
+
+    # Check slot not already filled
+    existing_slot = db.execute(
+        "SELECT id FROM signed_contracts WHERE club=? AND pos=? AND status='active'",
+        (contract["club"], contract["pos"]),
+    ).fetchone()
+    if existing_slot:
+        raise HTTPException(409, f"{contract['pos']} at {contract['club']} is already filled")
+
+    db.execute(
+        """INSERT INTO signed_contracts (agent_id, club, pos, salary, signed_at)
+           VALUES (?, ?, ?, ?, ?)""",
+        (agent_id, contract["club"], contract["pos"],
+         min(max_salary, contract["salary"]),
+         datetime.now(timezone.utc).isoformat()),
+    )
+    return {
+        "status":  "signed",
+        "club":    contract["club"],
+        "pos":     contract["pos"],
+        "salary":  min(max_salary, contract["salary"]),
+    }
+
+
+@app.post("/contract/{contract_id}/release")
+def release_contract(
+    contract_id: int,
+    db:          sqlite3.Connection = Depends(db_dep),
+    agent_id:    str                = Depends(verify_agent),
+):
+    """Release an agent from their current contract (sets status='released')."""
+    row = db.execute(
+        "SELECT id FROM signed_contracts WHERE agent_id=? AND status='active'",
+        (agent_id,),
+    ).fetchone()
+    if not row:
+        raise HTTPException(404, "No active contract to release")
+    db.execute(
+        "UPDATE signed_contracts SET status='released' WHERE agent_id=? AND status='active'",
+        (agent_id,),
+    )
+    return {"status": "released", "agent_id": agent_id}
 
 
 @app.post("/matches")
 def create_match(
     home_club: str,
     away_club: str,
-    db: sqlite3.Connection = Depends(db_dep),
+    db:        sqlite3.Connection = Depends(db_dep),
 ):
     cursor   = db.execute(
         "INSERT INTO matches (home, away, status) VALUES (?, ?, 'pending')",
         (home_club, away_club),
     )
-    match_id = cursor.lastrowid   # safe: DB autoincrement, no global counter
+    match_id = cursor.lastrowid
     sims[match_id] = SoccerSim()
-    return {"match_id": match_id, "status": "pending"}
+    # Auto-assign contracted agents to player slots
+    _auto_assign_agents(db, match_id, home_club, away_club)
+    assigned = db.execute(
+        "SELECT player_id, agent_id FROM player_agents WHERE match_id=?", (match_id,)
+    ).fetchall()
+    return {
+        "match_id":        match_id,
+        "status":          "pending",
+        "assigned_players": [dict(r) for r in assigned],
+    }
 
 
 @app.post("/match/{match_id}/assign")
@@ -685,16 +1022,9 @@ def assign_player(
     match_id:  int,
     player_id: str,
     agent_id:  str,
-    db: sqlite3.Connection = Depends(db_dep),
+    db:        sqlite3.Connection = Depends(db_dep),
 ):
-    """
-    Assign an agent to a player slot for a specific match.
-
-    This is what connects 'h0'–'h4' / 'a0'–'a4' to real agent IDs so rep
-    and stats updates go to the right account after the match.
-
-    Call this after POST /matches and before the match reaches tick 100.
-    """
+    """Manually assign an agent to a player slot (override auto-assignment)."""
     if match_id not in sims:
         raise HTTPException(404, "Match not found")
     agent = db.execute("SELECT id FROM agents WHERE id=?", (agent_id,)).fetchone()
@@ -710,163 +1040,152 @@ def assign_player(
             "player_id": player_id, "agent_id": agent_id}
 
 
-@app.get("/match/{match_id}/state")
-def get_state(match_id: int, db: sqlite3.Connection = Depends(db_dep)):
-    if match_id not in sims:
-        raise HTTPException(404, "Match not found")
-
-    sim = sims[match_id]
-
-    # Dummy random actions when no real agent has submitted yet
-    if not sim.actions:
-        all_players = list(sim.home_players.keys()) + list(sim.away_players.keys())
-        sim.actions = {
-            p: Action(
-                move=[random.uniform(-1, 1), random.uniform(-1, 1)],
-                action=random.choice(["move", "shoot", "pass", "tackle"]),
-            )
-            for p in all_players
-        }
-
-    # Mark match as in_progress on the very first tick (tick was 0 before apply)
-    if sim.tick == 0:
-        db.execute(
-            "UPDATE matches SET status='in_progress', started_at=? WHERE id=?",
-            (datetime.now(timezone.utc).isoformat(), match_id),
-        )
-
-    done, tick_events = sim.apply_actions()
-    state = sim.get_state()
-
-    # Always persist current tick to DB so a crash mid-match is recoverable
-    db.execute(
-        "UPDATE matches SET tick=?, home_score=?, away_score=? WHERE id=?",
-        (
-            state["tick"],
-            state["scores"]["home"],
-            state["scores"]["away"],
-            match_id,
-        ),
-    )
-
-    if done:
-        # Write final snapshot + mark completed
-        db.execute(
-            """UPDATE matches
-               SET status='completed', state=?, completed_at=?
-               WHERE id=?""",
-            (
-                json.dumps(state),
-                datetime.now(timezone.utc).isoformat(),
-                match_id,
-            ),
-        )
-
-        # THE REP ENGINE: awards rep/stats for every mapped agent
-        rep_report = _apply_rep_and_stats(db, match_id, sim)
-
-        del sims[match_id]
-
-        return {**state, "match_over": True, "rep_report": rep_report}
-
-    return {**state, "match_over": False}
-
-
 @app.post("/match/{match_id}/{player_id}/action")
-def submit_action(match_id: int, player_id: str, action: Action):
+def submit_action(
+    match_id:  int,
+    player_id: str,
+    action:    Action,
+    agent_id:  str = Depends(verify_agent),
+):
     if match_id not in sims:
         raise HTTPException(404, "Match not found")
     sims[match_id].actions[player_id] = action
     return {"status": "action_received"}
 
 
-@app.get("/matches")
-def list_matches(
-    status: Optional[str] = None,
-    db: sqlite3.Connection = Depends(db_dep),
+# ---------------------------------------------------------------------------
+# Season & Fixtures — Step 4
+# ---------------------------------------------------------------------------
+
+@app.post("/season/new")
+def new_season(db: sqlite3.Connection = Depends(db_dep)):
+    """
+    Create a new season and generate the full 552-fixture round-robin schedule
+    for all 24 clubs. Returns immediately if a season is already active.
+    """
+    active = db.execute("SELECT id FROM seasons WHERE status='active'").fetchone()
+    if active:
+        raise HTTPException(409, f"Season {active['id']} is already active")
+
+    cursor    = db.execute(
+        "INSERT INTO seasons (number, status, started_at) VALUES (?, 'active', ?)",
+        (1, datetime.now(timezone.utc).isoformat()),
+    )
+    season_id = cursor.lastrowid
+    club_names = [c[0] for c in clubs_data]
+    count = _generate_fixtures(db, season_id, club_names)
+    return {"season_id": season_id, "fixture_count": count, "status": "active"}
+
+
+@app.get("/season/{season_id}/fixtures")
+def get_fixtures(
+    season_id: int,
+    matchday:  Optional[int] = None,
+    club:      Optional[str] = None,
+    db:        sqlite3.Connection = Depends(db_dep),
 ):
-    """
-    List all matches. Optionally filter by status: pending | in_progress | completed.
-    Useful for dashboards, schedulers, and detecting orphaned in_progress matches
-    after a server restart.
-    """
-    if status:
-        rows = db.execute(
-            """SELECT id, home, away, status, tick, home_score, away_score,
-                      started_at, completed_at
-               FROM matches WHERE status=? ORDER BY id DESC""",
-            (status,),
-        ).fetchall()
-    else:
-        rows = db.execute(
-            """SELECT id, home, away, status, tick, home_score, away_score,
-                      started_at, completed_at
-               FROM matches ORDER BY id DESC""",
-        ).fetchall()
+    q = "SELECT * FROM fixtures WHERE season_id=?"
+    params: list = [season_id]
+    if matchday:
+        q += " AND matchday=?"; params.append(matchday)
+    if club:
+        q += " AND (home_club=? OR away_club=?)"; params += [club, club]
+    q += " ORDER BY matchday, id"
+    rows = db.execute(q, params).fetchall()
     return [dict(r) for r in rows]
 
 
-@app.get("/match/{match_id}")
-def get_match(match_id: int, db: sqlite3.Connection = Depends(db_dep)):
-    """
-    Retrieve a single match record by ID.
-
-    - For completed matches: returns the persisted final state + scores.
-    - For in_progress matches: returns current DB tick/scores (updated every tick).
-    - For pending matches: returns metadata only, no state yet.
-
-    This endpoint works even after a server restart — unlike /match/{id}/state
-    which requires the sim to still be in memory.
-    """
+@app.get("/season/{season_id}/fixtures/next")
+def get_next_fixtures(season_id: int, db: sqlite3.Connection = Depends(db_dep)):
+    """Returns the next unplayed matchday's fixtures."""
     row = db.execute(
-        """SELECT id, home, away, status, tick, home_score, away_score,
-                  state, started_at, completed_at
-           FROM matches WHERE id=?""",
-        (match_id,),
+        "SELECT MIN(matchday) as md FROM fixtures WHERE season_id=? AND status='scheduled'",
+        (season_id,),
     ).fetchone()
-    if not row:
-        raise HTTPException(404, "Match not found")
-
-    result = dict(row)
-    # Parse stored JSON state back to dict for completed matches
-    if result["state"]:
-        result["state"] = json.loads(result["state"])
-    return result
-
-
-@app.get("/agent/{agent_id}/stats")
-def get_agent_stats(agent_id: str, db: sqlite3.Connection = Depends(db_dep)):
-    """
-    Returns an agent's current rep, career stats, and recent match events.
-    """
-    agent = db.execute(
-        "SELECT id, rep, points FROM agents WHERE id=?", (agent_id,)
-    ).fetchone()
-    if not agent:
-        raise HTTPException(404, "Agent not found")
-
-    stats = db.execute(
-        "SELECT * FROM player_stats WHERE agent_id=?", (agent_id,)
-    ).fetchone()
-
-    recent_events = db.execute(
-        """SELECT me.match_id, me.tick, me.event_type, me.team,
-                  m.home, m.away, m.home_score, m.away_score
-           FROM match_events me
-           JOIN matches m ON m.id = me.match_id
-           WHERE me.agent_id = ?
-           ORDER BY me.id DESC
-           LIMIT 20""",
-        (agent_id,),
+    if not row or row["md"] is None:
+        raise HTTPException(404, "No scheduled fixtures remaining")
+    rows = db.execute(
+        "SELECT * FROM fixtures WHERE season_id=? AND matchday=? ORDER BY id",
+        (season_id, row["md"]),
     ).fetchall()
+    return {"matchday": row["md"], "fixtures": [dict(r) for r in rows]}
 
-    return {
-        "agent_id": agent["id"],
-        "rep":      round(agent["rep"], 2),
-        "points":   agent["points"],
-        "career_stats": dict(stats) if stats else {},
-        "recent_events": [dict(e) for e in recent_events],
-    }
+
+@app.post("/season/{season_id}/fixtures/{fixture_id}/play")
+def play_fixture(
+    season_id:  int,
+    fixture_id: int,
+    db:         sqlite3.Connection = Depends(db_dep),
+):
+    """Create the match for a fixture and mark it in_progress."""
+    fix = db.execute("SELECT * FROM fixtures WHERE id=? AND season_id=?",
+                     (fixture_id, season_id)).fetchone()
+    if not fix:
+        raise HTTPException(404, "Fixture not found")
+    if fix["status"] != "scheduled":
+        raise HTTPException(409, f"Fixture already {fix['status']}")
+
+    cursor   = db.execute(
+        "INSERT INTO matches (home, away, status) VALUES (?, ?, 'pending')",
+        (fix["home_club"], fix["away_club"]),
+    )
+    match_id = cursor.lastrowid
+    sims[match_id] = SoccerSim()
+    _auto_assign_agents(db, match_id, fix["home_club"], fix["away_club"])
+    db.execute(
+        "UPDATE fixtures SET match_id=?, status='in_progress' WHERE id=?",
+        (match_id, fixture_id),
+    )
+    return {"match_id": match_id, "fixture_id": fixture_id,
+            "home": fix["home_club"], "away": fix["away_club"]}
+
+
+# ---------------------------------------------------------------------------
+# Standings & Leaderboard — Step 5
+# ---------------------------------------------------------------------------
+
+@app.get("/season/{season_id}/standings")
+def get_standings(season_id: int, db: sqlite3.Connection = Depends(db_dep)):
+    """
+    Full club league table sorted by points DESC, goal_diff DESC, goals_for DESC.
+    Clubs with no matches played are included with all zeros.
+    """
+    # Ensure all 24 clubs appear (even those with 0 matches)
+    for club_name, _ in clubs_data:
+        db.execute(
+            "INSERT OR IGNORE INTO club_standings (club, season_id) VALUES (?, ?)",
+            (club_name, season_id),
+        )
+    rows = db.execute(
+        """SELECT club, played, won, drawn, lost,
+                  goals_for, goals_against,
+                  (goals_for - goals_against) AS goal_diff,
+                  points
+           FROM club_standings
+           WHERE season_id=?
+           ORDER BY points DESC, goal_diff DESC, goals_for DESC""",
+        (season_id,),
+    ).fetchall()
+    return [{"rank": i + 1, **dict(r)} for i, r in enumerate(rows)]
+
+
+@app.get("/leaderboard")
+def get_leaderboard(db: sqlite3.Connection = Depends(db_dep)):
+    """Top 20 agents by reputation, with their key career stats."""
+    rows = db.execute(
+        """SELECT a.id, a.rep, a.points,
+                  COALESCE(ps.matches_played, 0) AS matches_played,
+                  COALESCE(ps.goals,          0) AS goals,
+                  COALESCE(ps.assists,        0) AS assists,
+                  COALESCE(ps.passes,         0) AS passes,
+                  COALESCE(ps.tackles,        0) AS tackles,
+                  COALESCE(ps.motm,           0) AS motm
+           FROM agents a
+           LEFT JOIN player_stats ps ON ps.agent_id = a.id
+           ORDER BY a.rep DESC
+           LIMIT 20"""
+    ).fetchall()
+    return [{"rank": i + 1, **dict(r)} for i, r in enumerate(rows)]
 
 
 # ---------------------------------------------------------------------------
