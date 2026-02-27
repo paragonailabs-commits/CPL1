@@ -25,17 +25,25 @@ DATABASE = "cpl.db"
 
 @contextmanager
 def get_db() -> Generator[sqlite3.Connection, None, None]:
-    conn = sqlite3.connect(DATABASE, isolation_level=None,
-                           detect_types=sqlite3.PARSE_DECLTYPES)
+    conn = sqlite3.connect(
+        DATABASE,
+        isolation_level=None,
+        detect_types=sqlite3.PARSE_DECLTYPES,
+        check_same_thread=False,   # allow FastAPI to close conn in any thread
+    )
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA journal_mode=WAL;")   # concurrent reads + writes
+    conn.execute("PRAGMA busy_timeout=5000;")  # wait up to 5s on lock
     conn.execute("PRAGMA foreign_keys=ON;")
     try:
         conn.execute("BEGIN")
         yield conn
         conn.execute("COMMIT")
     except Exception:
-        conn.execute("ROLLBACK")
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
         raise
     finally:
         conn.close()
