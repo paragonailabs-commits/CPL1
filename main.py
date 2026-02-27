@@ -145,26 +145,27 @@ def _seed(db: sqlite3.Connection) -> None:
 
 def _migrate() -> None:
     """
-    Add columns introduced in later versions to existing tables.
-    Runs in its own connection BEFORE init_db, outside any transaction.
+    Schema migrations that run before init_db on every startup.
+    Uses its own raw connection (no explicit transaction) so ALTER TABLE
+    auto-commits — which is required in SQLite.
 
-    Rules:
-      - ALTER TABLE ... ADD COLUMN cannot add UNIQUE/PRIMARY KEY columns
-        in SQLite, so api_key gets a plain TEXT column here (uniqueness is
-        enforced by application logic on write, not the schema constraint).
-      - Each ALTER is guarded by a PRAGMA table_info check.
+    Migrations:
+      1. Add api_key column to agents (plain TEXT — SQLite blocks ADD UNIQUE).
+      2. Add passes/motm columns to player_stats.
+      3. Recreate club_standings without its FOREIGN KEY on season_id,
+         which caused IntegrityError when matches were played before a season
+         was created. Uses the rename-recreate pattern (SQLite has no DROP FK).
     """
-    migrations = [
-        # api_key: plain TEXT here — SQLite won't allow ADD COLUMN with UNIQUE
-        ("agents",       "api_key TEXT"),
-        ("player_stats", "passes  INTEGER DEFAULT 0"),
-        ("player_stats", "motm    INTEGER DEFAULT 0"),
-    ]
-    # Use a raw connection — no BEGIN/COMMIT, ALTER TABLE is auto-committed
     conn = sqlite3.connect(DATABASE)
     conn.row_factory = sqlite3.Row
     try:
-        for table, col_def in migrations:
+        # 1 & 2: Simple ADD COLUMN migrations
+        add_col_migrations = [
+            ("agents",       "api_key TEXT"),
+            ("player_stats", "passes  INTEGER DEFAULT 0"),
+            ("player_stats", "motm    INTEGER DEFAULT 0"),
+        ]
+        for table, col_def in add_col_migrations:
             col_name = col_def.split()[0]
             try:
                 existing = [r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
@@ -172,7 +173,43 @@ def _migrate() -> None:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_def}")
                     conn.commit()
             except Exception:
-                pass   # table doesn't exist yet — init_db will create it
+                pass  # table doesn't exist yet — init_db will create it
+
+        # 3. Drop FK from club_standings via rename-recreate (only if it exists
+        #    with the old schema that had a FK constraint).
+        try:
+            # Check if club_standings exists at all
+            tbl = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='club_standings'"
+            ).fetchone()
+            if tbl and "FOREIGN KEY" in (tbl["sql"] or ""):
+                # Rename old table, create new one without FK, copy data, drop old
+                conn.execute("ALTER TABLE club_standings RENAME TO club_standings_old")
+                conn.execute("""
+                    CREATE TABLE club_standings (
+                        club           TEXT    NOT NULL,
+                        season_id      INTEGER NOT NULL DEFAULT 0,
+                        played         INTEGER DEFAULT 0,
+                        won            INTEGER DEFAULT 0,
+                        drawn          INTEGER DEFAULT 0,
+                        lost           INTEGER DEFAULT 0,
+                        goals_for      INTEGER DEFAULT 0,
+                        goals_against  INTEGER DEFAULT 0,
+                        points         INTEGER DEFAULT 0,
+                        PRIMARY KEY (club, season_id)
+                    )
+                """)
+                conn.execute("""
+                    INSERT INTO club_standings
+                        SELECT club, season_id, played, won, drawn, lost,
+                               goals_for, goals_against, points
+                        FROM club_standings_old
+                """)
+                conn.execute("DROP TABLE club_standings_old")
+                conn.commit()
+        except Exception:
+            try: conn.execute("ROLLBACK")
+            except: pass
     finally:
         conn.close()
 
@@ -313,10 +350,12 @@ def init_db() -> None:
         """)
 
         # Club standings (Step 5)
+        # No FK on season_id: standings are written by _apply_rep_and_stats
+        # which runs BEFORE a season may exist (matches can be played ad-hoc).
         db.execute("""
             CREATE TABLE IF NOT EXISTS club_standings (
                 club           TEXT    NOT NULL,
-                season_id      INTEGER NOT NULL,
+                season_id      INTEGER NOT NULL DEFAULT 0,
                 played         INTEGER DEFAULT 0,
                 won            INTEGER DEFAULT 0,
                 drawn          INTEGER DEFAULT 0,
@@ -324,8 +363,7 @@ def init_db() -> None:
                 goals_for      INTEGER DEFAULT 0,
                 goals_against  INTEGER DEFAULT 0,
                 points         INTEGER DEFAULT 0,
-                PRIMARY KEY (club, season_id),
-                FOREIGN KEY (season_id) REFERENCES seasons(id)
+                PRIMARY KEY (club, season_id)
             )
         """)
 
@@ -588,7 +626,7 @@ def _apply_rep_and_stats(db, match_id: int, sim: SoccerSim, season_id: int = 1) 
         else:
             result = "loss"
         _add_rep(agent_id, REP[result])
-        _agent_delta(agent_id)[result + "s"] += 1
+        _agent_delta(agent_id)[{"win":"wins","draw":"draws","loss":"losses"}[result]] += 1
 
     # 5. Man of Match — Step 6
     motm_scores = {
@@ -652,30 +690,37 @@ def _apply_rep_and_stats(db, match_id: int, sim: SoccerSim, season_id: int = 1) 
         else:                                    pts = CLUB_PTS["loss"]
         db.execute("UPDATE agents SET points = points + ? WHERE id=?", (pts, agent_id))
 
-    # 8. Update club_standings — Step 5
-    match_row = db.execute("SELECT home, away FROM matches WHERE id=?", (match_id,)).fetchone()
-    if match_row:
-        for club, gf, ga in [
-            (match_row["home"], home_score, away_score),
-            (match_row["away"], away_score, home_score),
-        ]:
-            if gf > ga:   w, d, l, pts = 1, 0, 0, 3
-            elif gf == ga: w, d, l, pts = 0, 1, 0, 1
-            else:          w, d, l, pts = 0, 0, 1, 0
-            db.execute(
-                """INSERT INTO club_standings (club, season_id, played, won, drawn, lost,
-                                               goals_for, goals_against, points)
-                   VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(club, season_id) DO UPDATE SET
-                       played        = played + 1,
-                       won           = won   + excluded.won,
-                       drawn         = drawn + excluded.drawn,
-                       lost          = lost  + excluded.lost,
-                       goals_for     = goals_for     + excluded.goals_for,
-                       goals_against = goals_against + excluded.goals_against,
-                       points        = points + excluded.points""",
-                (club, season_id, w, d, l, gf, ga, pts),
-            )
+    # 8. Update club_standings — only if a season is active
+    # Matches played before any season is created are pre-season friendlies
+    # and are not recorded in the standings table (avoids FK violation).
+    active_season = db.execute(
+        "SELECT id FROM seasons WHERE status='active' ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+
+    if active_season:
+        match_row = db.execute("SELECT home, away FROM matches WHERE id=?", (match_id,)).fetchone()
+        if match_row:
+            for club, gf, ga in [
+                (match_row["home"], home_score, away_score),
+                (match_row["away"], away_score, home_score),
+            ]:
+                if gf > ga:    w, d, l, pts = 1, 0, 0, 3
+                elif gf == ga: w, d, l, pts = 0, 1, 0, 1
+                else:          w, d, l, pts = 0, 0, 1, 0
+                db.execute(
+                    """INSERT INTO club_standings (club, season_id, played, won, drawn, lost,
+                                                   goals_for, goals_against, points)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(club, season_id) DO UPDATE SET
+                           played        = played + 1,
+                           won           = won   + excluded.won,
+                           drawn         = drawn + excluded.drawn,
+                           lost          = lost  + excluded.lost,
+                           goals_for     = goals_for     + excluded.goals_for,
+                           goals_against = goals_against + excluded.goals_against,
+                           points        = points + excluded.points""",
+                    (club, active_season["id"], 1, w, d, l, gf, ga, pts),
+                )
 
     return {
         "final_score": {"home": home_score, "away": away_score},
