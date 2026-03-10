@@ -400,13 +400,21 @@
 // ── Config ──────────────────────────────────────────────────────────────────
 let API        = 'http://localhost:8000';
 let REFRESH_MS = 1000;
-let seasonId   = 1;
+let seasonId   = null;   // auto-detected from server
 
 // ── State ───────────────────────────────────────────────────────────────────
-let activeMatchId   = null;
-let knownMatches    = [];
-let seenEventIds    = new Set();
-let refreshTimer    = null;
+let activeMatchId     = null;
+let knownMatches      = [];
+let seenEventIds      = new Set();
+let refreshTimer      = null;
+let tickRunning       = false;   // prevent overlapping ticks
+let cachedEventMatchIds = new Set();  // completed-match events already fetched
+
+// ── Data hashes for smart re-render ─────────────────────────────────────────
+let _prevMatchSelectorKey = '';
+let _prevLeaderboardKey   = '';
+let _prevStandingsKey     = '';
+let _slowCounter          = 0;   // standings/leaderboard refresh every 5 ticks
 
 // ── Utility ─────────────────────────────────────────────────────────────────
 async function get(path) {
@@ -417,10 +425,24 @@ async function get(path) {
 
 function setStatus(online, label) {
   const dot = document.getElementById('status-dot');
-  dot.className = 'dot' + (online ? '' : ' offline');
-  document.getElementById('server-label').textContent = label;
+  const cls = 'dot' + (online ? '' : ' offline');
+  if (dot.className !== cls) dot.className = cls;
+  const sl = document.getElementById('server-label');
+  if (sl.textContent !== label) sl.textContent = label;
   document.getElementById('last-update').textContent =
     online ? new Date().toLocaleTimeString() : '—';
+}
+
+// ── Season auto-detect ──────────────────────────────────────────────────────
+async function detectSeason() {
+  try {
+    const s = await get('/season/active');
+    seasonId = s.id;
+    document.getElementById('season-label').textContent = `season ${s.number}`;
+  } catch {
+    seasonId = null;
+    document.getElementById('season-label').textContent = 'season —';
+  }
 }
 
 // ── Config panel ────────────────────────────────────────────────────────────
@@ -431,6 +453,11 @@ document.getElementById('refresh-rate').addEventListener('input', e => {
 
 function applyConfig() {
   API = document.getElementById('api-url').value.replace(/\/$/, '');
+  seasonId = null;
+  cachedEventMatchIds.clear();
+  _prevMatchSelectorKey = '';
+  _prevLeaderboardKey   = '';
+  _prevStandingsKey     = '';
   stopRefresh(); startRefresh();
 }
 
@@ -487,9 +514,7 @@ function drawPitch(state) {
   // Goals
   const gw = 12, gh = ch * 0.18;
   ctx.strokeStyle = 'rgba(150,200,150,0.4)';
-  // Left goal
   ctx.strokeRect(8 - gw, ch / 2 - gh, gw, gh * 2);
-  // Right goal
   ctx.strokeRect(cw - 8, ch / 2 - gh, gw, gh * 2);
 
   // Penalty boxes
@@ -545,14 +570,23 @@ function drawPitch(state) {
   );
 }
 
-// ── Match selector ───────────────────────────────────────────────────────────
+// ── Match selector (smart update — only re-render when data changes) ─────────
 function renderMatchSelector(matches) {
   const wrap = document.getElementById('match-selector');
-  wrap.innerHTML = '';
   const live = matches.filter(m => m.status === 'in_progress' || m.status === 'pending');
   const done = matches.filter(m => m.status === 'completed').slice(0, 5);
+  const visible = [...live, ...done];
 
-  [...live, ...done].forEach(m => {
+  // Build a key from the visible matches to detect changes
+  const key = visible.map(m =>
+    `${m.id}:${m.status}:${m.tick}:${m.id === activeMatchId ? 1 : 0}`
+  ).join('|');
+
+  if (key === _prevMatchSelectorKey) return;  // nothing changed — skip DOM rebuild
+  _prevMatchSelectorKey = key;
+
+  wrap.innerHTML = '';
+  visible.forEach(m => {
     const btn = document.createElement('button');
     btn.className = 'match-btn' +
       (m.id === activeMatchId ? ' active' : '') +
@@ -561,11 +595,14 @@ function renderMatchSelector(matches) {
     if (m.status === 'in_progress') {
       btn.textContent += ` [${m.tick}]`;
     }
-    btn.onclick = () => { activeMatchId = m.id; };
+    btn.onclick = () => {
+      activeMatchId = m.id;
+      _prevMatchSelectorKey = '';  // force re-render on next tick to update active state
+    };
     wrap.appendChild(btn);
   });
 
-  // Auto-select first live match
+  // Auto-select first live match if none selected
   if (!activeMatchId && live.length) activeMatchId = live[0].id;
 }
 
@@ -588,10 +625,18 @@ function updateOverlay(matchInfo, state) {
   }
 }
 
-// ── Leaderboard ──────────────────────────────────────────────────────────────
+// ── Leaderboard (smart update) ───────────────────────────────────────────────
 function renderLeaderboard(board) {
   const el = document.getElementById('leaderboard-list');
-  if (!board.length) { el.innerHTML = '<div class="empty">No agents yet</div>'; return; }
+  if (!board.length) {
+    if (el.innerHTML.includes('No agents yet')) return;
+    el.innerHTML = '<div class="empty">No agents yet</div>';
+    return;
+  }
+
+  const key = board.slice(0, 20).map(a => `${a.id}:${a.rep}`).join('|');
+  if (key === _prevLeaderboardKey) return;
+  _prevLeaderboardKey = key;
 
   el.innerHTML = board.slice(0, 20).map(a => {
     const rankClass = a.rank === 1 ? 'gold' : a.rank === 2 ? 'silver' : a.rank === 3 ? 'bronze' : '';
@@ -637,10 +682,18 @@ function pushEvents(events) {
   while (feed.children.length > 60) feed.removeChild(feed.lastChild);
 }
 
-// ── Standings ────────────────────────────────────────────────────────────────
+// ── Standings (smart update) ─────────────────────────────────────────────────
 function renderStandings(rows) {
   const wrap = document.getElementById('standings-wrap');
-  if (!rows.length) { wrap.innerHTML = '<div class="empty">No standings yet</div>'; return; }
+  if (!rows.length) {
+    if (wrap.innerHTML.includes('No standings yet')) return;
+    wrap.innerHTML = '<div class="empty">No standings yet</div>';
+    return;
+  }
+
+  const key = rows.map(r => `${r.club}:${r.points}:${r.played}`).join('|');
+  if (key === _prevStandingsKey) return;
+  _prevStandingsKey = key;
 
   wrap.innerHTML = `
     <table class="tbl">
@@ -668,15 +721,20 @@ function renderStandings(rows) {
     </table>`;
 }
 
-// ── Refresh loop ─────────────────────────────────────────────────────────────
+// ── Refresh loop (with overlap guard + staggered slow fetches) ───────────────
 async function tick() {
+  if (tickRunning) return;   // previous tick still in flight — skip
+  tickRunning = true;
   try {
-    // Matches list
+    // Auto-detect season on first tick (or when lost)
+    if (seasonId === null) await detectSeason();
+
+    // Matches list (fast — always fetch)
     const matches = await get('/matches');
     knownMatches  = matches;
     renderMatchSelector(matches);
 
-    // Active match state
+    // Active match state (fast — always fetch for live pitch)
     const matchInfo = matches.find(m => m.id === activeMatchId);
     if (activeMatchId && matchInfo?.status === 'in_progress') {
       try {
@@ -684,12 +742,10 @@ async function tick() {
         drawPitch(state);
         updateOverlay(matchInfo, state);
 
-        // Fetch recent events for this match
-        const agentStats = await get(`/match/${activeMatchId}`).catch(() => null);
-        if (agentStats?.events) pushEvents(agentStats.events);
-
+        // Fetch live events for this match
+        const events = await get(`/match/${activeMatchId}/events`).catch(() => []);
+        if (events?.length) pushEvents(events.slice(-30));
       } catch (e) {
-        // Match may have just finished
         drawPitch(null);
         updateOverlay(matchInfo, null);
       }
@@ -698,33 +754,44 @@ async function tick() {
       updateOverlay(matchInfo, null);
     }
 
-    // Leaderboard
-    const board = await get('/leaderboard');
-    renderLeaderboard(board);
+    // Slow-poll: leaderboard + standings every 5 ticks (~5s at 1s rate)
+    _slowCounter++;
+    if (_slowCounter >= 5) {
+      _slowCounter = 0;
 
-    // Standings (season 1)
-    try {
-      const standings = await get(`/season/${seasonId}/standings`);
-      renderStandings(standings);
-      document.getElementById('season-label').textContent = `season ${seasonId}`;
-    } catch (e) {
-      // No season yet
+      const board = await get('/leaderboard');
+      renderLeaderboard(board);
+
+      if (seasonId) {
+        try {
+          const standings = await get(`/season/${seasonId}/standings`);
+          renderStandings(standings);
+        } catch (e) { /* no standings yet */ }
+      }
+
+      // Completed match events — fetch once per match, then cache
+      try {
+        const recentDone = matches.filter(m => m.status === 'completed').slice(0, 5);
+        for (const m of recentDone) {
+          if (cachedEventMatchIds.has(m.id)) continue;  // already fetched
+          const events = await get(`/match/${m.id}/events`).catch(() => []);
+          if (events?.length) pushEvents(events.slice(-20));
+          cachedEventMatchIds.add(m.id);
+          // Keep cache bounded
+          if (cachedEventMatchIds.size > 50) {
+            const oldest = cachedEventMatchIds.values().next().value;
+            cachedEventMatchIds.delete(oldest);
+          }
+        }
+      } catch(e) {}
     }
 
-    // Recent match events (from completed matches)
-    try {
-      const recentMatches = matches.filter(m => m.status === 'completed').slice(0, 3);
-      for (const m of recentMatches) {
-        const detail = await get(`/match/${m.id}`);
-        if (detail?.events) pushEvents(detail.events.slice(-20));
-      }
-    } catch(e) {}
-
     setStatus(true, API);
-
   } catch (e) {
     setStatus(false, 'server unreachable');
     drawPitch(null);
+  } finally {
+    tickRunning = false;
   }
 }
 
@@ -734,6 +801,7 @@ function startRefresh() {
 }
 function stopRefresh() {
   if (refreshTimer) clearInterval(refreshTimer);
+  refreshTimer = null;
 }
 
 // ── Boot ──────────────────────────────────────────────────────────────────────
