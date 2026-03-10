@@ -1,8 +1,11 @@
 import sqlite3
 import json
+import math
+import time
 import random
 import secrets
 import hashlib
+import threading
 import numpy as np
 from contextlib import contextmanager, asynccontextmanager
 from datetime import datetime, timezone
@@ -413,115 +416,223 @@ class MatchEvent:
 
 
 # ---------------------------------------------------------------------------
-# Soccer simulation
+# Soccer simulation — real-time tick-based engine
 # ---------------------------------------------------------------------------
 
 class SoccerSim:
+    """
+    5v5 soccer simulation.  One tick = one game step (100 ticks per match).
+
+    Real-time flow for agents:
+      1. GET  /match/{id}/state             → read current state (no side effects)
+      2. POST /match/{id}/{player}/action   → submit action for this tick
+      3. When all real agents submit (or POST /match/{id}/tick forces it),
+         the tick advances and state updates.
+    """
+
+    TICK_TIMEOUT = 5.0  # seconds before auto-filling missing actions
+
     def __init__(self):
         self.width, self.height = 100, 50
+        self.all_players = [f"h{i}" for i in range(5)] + [f"a{i}" for i in range(5)]
+        self.auto_players: set = set()   # slots with no real agent → auto-filled
+        self.lock = threading.Lock()
         self.reset()
 
+    # ── Formations ────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _formation(prefix: str) -> Dict[str, List[float]]:
+        """Starting positions: GK-DF-MF-FW-ST."""
+        if prefix == "h":
+            return {
+                "h0": [5.0, 25.0],     # GK
+                "h1": [22.0, 15.0],    # DF
+                "h2": [45.0, 25.0],    # MF
+                "h3": [68.0, 35.0],    # FW
+                "h4": [82.0, 25.0],    # ST
+            }
+        return {
+            "a0": [95.0, 25.0],    # GK
+            "a1": [78.0, 35.0],    # DF
+            "a2": [55.0, 25.0],    # MF
+            "a3": [32.0, 15.0],    # FW
+            "a4": [18.0, 25.0],    # ST
+        }
+
     def reset(self):
-        self.ball         = [50.0, 25.0]
-        self.home_players = {f"h{i}": [10 + i * 10, 10 + (i % 5) * 8] for i in range(5)}
-        self.away_players = {f"a{i}": [90 - i * 10, 40 - (i % 5) * 8] for i in range(5)}
-        self.scores       = {"home": 0, "away": 0}
-        self.tick         = 0
-        self.possession   = random.choice(["home", "away"])
-        self.actions:     Dict[str, Action] = {}
-        self.last_passer: Optional[str]     = None
-        self.events:      List[MatchEvent]  = []
+        self.ball          = [50.0, 25.0]
+        self.home_players  = self._formation("h")
+        self.away_players  = self._formation("a")
+        self.scores        = {"home": 0, "away": 0}
+        self.tick          = 0
+        self.possession    = random.choice(["home", "away"])
+        self.last_passer: Optional[str]    = None
+        self.events:      List[MatchEvent] = []
+        self.tick_actions: Dict[str, Action] = {}   # actions for current tick
+        self.match_finished = False
+        self.tick_deadline  = time.time() + self.TICK_TIMEOUT
+
+    # ── Auto-player management ────────────────────────────────────────────
+
+    def set_auto_players(self, player_ids: set):
+        """Mark slots with no real agent — these get random actions each tick."""
+        self.auto_players = player_ids
+
+    # ── Action collection ─────────────────────────────────────────────────
+
+    def submit_action(self, player_id: str, action: Action) -> bool:
+        """Store action for this tick.  Returns True if all real agents have submitted."""
+        with self.lock:
+            self.tick_actions[player_id] = action
+            real_players = set(self.all_players) - self.auto_players
+            return all(p in self.tick_actions for p in real_players)
+
+    def pending_players(self) -> List[str]:
+        """Which real agents still haven't submitted for this tick."""
+        real_players = set(self.all_players) - self.auto_players
+        return sorted(p for p in real_players if p not in self.tick_actions)
+
+    # ── Tick advancement ──────────────────────────────────────────────────
+
+    def advance_tick(self) -> Tuple[bool, List[MatchEvent]]:
+        """Fill missing actions with defaults, apply physics, advance tick."""
+        with self.lock:
+            # Fill auto-players and any stragglers with random actions
+            for pid in self.all_players:
+                if pid not in self.tick_actions:
+                    self.tick_actions[pid] = Action(
+                        move=[random.uniform(-1, 1), random.uniform(-1, 1)],
+                        action=random.choice(["move", "shoot", "pass", "tackle"]),
+                    )
+            done, tick_events = self._apply_actions(self.tick_actions)
+            self.tick_actions = {}  # clear for next tick
+            self.tick_deadline = time.time() + self.TICK_TIMEOUT
+            if done:
+                self.match_finished = True
+            return done, tick_events
+
+    # ── Core simulation ───────────────────────────────────────────────────
 
     def _player_team(self, pid: str) -> str:
         return "home" if pid.startswith("h") else "away"
 
-    def apply_actions(self) -> Tuple[bool, List[MatchEvent]]:
+    def _apply_actions(self, actions: Dict[str, Action]) -> Tuple[bool, List[MatchEvent]]:
         tick_events: List[MatchEvent] = []
+        scored_this_tick = False
 
-        for pid, action in self.actions.items():
+        for pid, action in actions.items():
+            if scored_this_tick:
+                break  # only one goal per tick (kickoff resets everything)
+
             team_dict = self.home_players if pid.startswith("h") else self.away_players
             pos       = team_dict.get(pid, [50.0, 25.0])
             dx, dy    = action.move
             pid_team  = self._player_team(pid)
 
+            # Movement — clamped speed
+            speed = 3.0
             team_dict[pid] = [
-                max(0, min(self.width,  pos[0] + dx * 5)),
-                max(0, min(self.height, pos[1] + dy * 5)),
+                max(0, min(self.width,  pos[0] + dx * speed)),
+                max(0, min(self.height, pos[1] + dy * speed)),
             ]
 
-            # Pass — Step 2: emit MatchEvent for rep credit
+            # Pass
             if action.action == "pass" and self.possession == pid_team:
                 self.last_passer = pid
                 ev = MatchEvent(self.tick, "pass", pid, pid_team)
                 tick_events.append(ev)
                 self.events.append(ev)
 
-            # Tackle
+            # Tackle — success depends on proximity to ball
             if action.action == "tackle":
                 opp_team = "away" if pid_team == "home" else "home"
-                if self.possession == opp_team and random.random() < 0.40:
-                    self.possession  = pid_team
-                    self.last_passer = None
-                    ev = MatchEvent(self.tick, "tackle", pid, pid_team)
-                    tick_events.append(ev)
-                    self.events.append(ev)
+                if self.possession == opp_team:
+                    player_pos = team_dict[pid]
+                    dist = math.sqrt(
+                        (player_pos[0] - self.ball[0]) ** 2
+                        + (player_pos[1] - self.ball[1]) ** 2
+                    )
+                    tackle_chance = max(0.05, 0.45 - dist * 0.025)
+                    if random.random() < tackle_chance:
+                        self.possession  = pid_team
+                        self.last_passer = None
+                        ev = MatchEvent(self.tick, "tackle", pid, pid_team)
+                        tick_events.append(ev)
+                        self.events.append(ev)
 
-            # Shoot
+            # Shoot — realistic goal probability (~8% at close range)
             if action.action == "shoot" and self.possession == pid_team:
-                player_x = team_dict[pid][0]
-                dist_to_goal = (
-                    abs(self.width - player_x) if pid.startswith("h") else abs(player_x)
+                player_pos = team_dict[pid]
+                if pid.startswith("h"):
+                    goal_x, goal_y = float(self.width), 25.0
+                else:
+                    goal_x, goal_y = 0.0, 25.0
+                dist_to_goal = math.sqrt(
+                    (goal_x - player_pos[0]) ** 2
+                    + (goal_y - player_pos[1]) ** 2
                 )
-                if dist_to_goal < 15 and random.random() > 0.65:
-                    self.scores[pid_team] += 1
-                    goal_ev = MatchEvent(self.tick, "goal", pid, pid_team)
-                    tick_events.append(goal_ev)
-                    self.events.append(goal_ev)
+                if dist_to_goal < 22:
+                    goal_chance = max(0.02, 0.12 - dist_to_goal * 0.005)
+                    if random.random() < goal_chance:
+                        self.scores[pid_team] += 1
+                        goal_ev = MatchEvent(self.tick, "goal", pid, pid_team)
+                        tick_events.append(goal_ev)
+                        self.events.append(goal_ev)
 
-                    if (self.last_passer and self.last_passer != pid
-                            and self._player_team(self.last_passer) == pid_team):
-                        assist_ev = MatchEvent(self.tick, "assist", self.last_passer, pid_team)
-                        tick_events.append(assist_ev)
-                        self.events.append(assist_ev)
+                        if (self.last_passer and self.last_passer != pid
+                                and self._player_team(self.last_passer) == pid_team):
+                            assist_ev = MatchEvent(
+                                self.tick, "assist", self.last_passer, pid_team
+                            )
+                            tick_events.append(assist_ev)
+                            self.events.append(assist_ev)
 
-                    self.last_passer = None
-                    self._reset_ball()
+                        # Full kickoff reset
+                        self._reset_after_goal(pid_team)
+                        scored_this_tick = True
 
-        # Ball physics
-        poss_players = list(
-            self.home_players.values() if self.possession == "home"
-            else self.away_players.values()
-        )
-        if poss_players:
-            avg_poss = np.mean(poss_players, axis=0)
-            ball_dir = np.array(avg_poss) - np.array(self.ball)
-            norm     = np.linalg.norm(ball_dir)
-            if norm > 0:
-                ball_dir = ball_dir / norm * 2
-            self.ball = [
-                max(0, min(self.width,  self.ball[0] + float(ball_dir[0]))),
-                max(0, min(self.height, self.ball[1] + float(ball_dir[1]))),
-            ]
+        # Ball physics (skip if just reset after goal)
+        if not scored_this_tick:
+            poss_players = list(
+                self.home_players.values() if self.possession == "home"
+                else self.away_players.values()
+            )
+            if poss_players:
+                avg_poss = np.mean(poss_players, axis=0)
+                ball_dir = np.array(avg_poss) - np.array(self.ball)
+                norm     = np.linalg.norm(ball_dir)
+                if norm > 0:
+                    ball_dir = ball_dir / norm * 2
+                self.ball = [
+                    max(0, min(self.width,  self.ball[0] + float(ball_dir[0]))),
+                    max(0, min(self.height, self.ball[1] + float(ball_dir[1]))),
+                ]
 
-        self.actions = {}
         self.tick += 1
         return self.tick >= 100, tick_events
 
-    def _reset_ball(self):
-        self.ball = [50.0, 25.0]
+    def _reset_after_goal(self, scoring_team: str):
+        """Full kickoff: ball to centre, players to formations, possession to conceding team."""
+        self.ball          = [50.0, 25.0]
+        self.home_players  = self._formation("h")
+        self.away_players  = self._formation("a")
+        self.possession    = "away" if scoring_team == "home" else "home"
+        self.last_passer   = None
 
     def get_state(self) -> Dict:
         return {
-            "ball":         self.ball,
-            "home_players": self.home_players,
-            "away_players": self.away_players,
-            "scores":       self.scores,
+            "ball":         list(self.ball),
+            "home_players": {k: list(v) for k, v in self.home_players.items()},
+            "away_players": {k: list(v) for k, v in self.away_players.items()},
+            "scores":       dict(self.scores),
             "tick":         self.tick,
             "possession":   self.possession,
         }
 
 
 sims: Dict[int, SoccerSim] = {}
+sims_lock = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
@@ -650,13 +761,20 @@ def _apply_rep_and_stats(db, match_id: int, sim: SoccerSim, season_id: int = 1) 
             (match_id, sim.tick, "motm", motm_agent, ""),
         )
 
-    # 6. Write to DB
+    # 6. Write to DB — all playing agents get matches_played, even with zero events
+    all_playing_agents = set(rep_deltas.keys())
+    for row in rows:
+        if row["agent_id"]:
+            all_playing_agents.add(row["agent_id"])
+
     rep_summary = {}
-    for agent_id, delta in rep_deltas.items():
-        db.execute(
-            "UPDATE agents SET rep = MAX(0, MIN(100, rep + ?)) WHERE id=?",
-            (delta, agent_id),
-        )
+    for agent_id in all_playing_agents:
+        delta = rep_deltas.get(agent_id, 0.0)
+        if delta != 0.0:
+            db.execute(
+                "UPDATE agents SET rep = MAX(0, MIN(100, rep + ?)) WHERE id=?",
+                (delta, agent_id),
+            )
         sd = stats_deltas.get(agent_id, {})
         db.execute(
             """INSERT INTO player_stats
@@ -925,44 +1043,99 @@ def get_match(match_id: int, db: sqlite3.Connection = Depends(db_dep)):
 
 
 @app.get("/match/{match_id}/state")
-@limiter.limit("30/second")
-def get_state(request: Request, match_id: int, db: sqlite3.Connection = Depends(db_dep)):
+@limiter.limit("60/second")
+def get_state(request: Request, match_id: int):
+    """
+    Read-only match state.  Does NOT advance the simulation.
+    Agents poll this, then POST their action.  Automated matches use POST /tick.
+    """
+    if match_id in sims:
+        sim   = sims[match_id]
+        state = sim.get_state()
+        return {
+            **state,
+            "match_over":      sim.match_finished,
+            "pending_players": sim.pending_players(),
+        }
+
+    # Match may have just completed — serve final state from DB
+    with get_db() as db:
+        row = db.execute(
+            "SELECT state, home_score, away_score, status FROM matches WHERE id=?",
+            (match_id,),
+        ).fetchone()
+    if row and row["status"] == "completed" and row["state"]:
+        stored = json.loads(row["state"])
+        return {**stored, "match_over": True, "pending_players": []}
+
+    raise HTTPException(404, "Match not found or not started")
+
+
+@app.get("/match/{match_id}/events")
+def get_match_events(match_id: int, db: sqlite3.Connection = Depends(db_dep)):
+    """All events for a match (goals, assists, passes, tackles, motm)."""
+    rows = db.execute(
+        """SELECT id, match_id, tick, event_type, agent_id, team
+           FROM match_events WHERE match_id=? ORDER BY tick, id""",
+        (match_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _finalize_match(
+    db: sqlite3.Connection, match_id: int, sim: SoccerSim
+) -> Dict:
+    """Complete a match: persist state, apply rep/stats, update fixtures, clean up."""
+    state = sim.get_state()
+    rep_report = _apply_rep_and_stats(db, match_id, sim)
+    state["rep_report"] = rep_report  # stored so completed-match polls can read it
+
+    db.execute(
+        """UPDATE matches SET status='completed', tick=?, home_score=?, away_score=?,
+           state=?, completed_at=? WHERE id=?""",
+        (state["tick"], state["scores"]["home"], state["scores"]["away"],
+         json.dumps(state), datetime.now(timezone.utc).isoformat(), match_id),
+    )
+    db.execute(
+        "UPDATE fixtures SET status='completed' WHERE match_id=?",
+        (match_id,),
+    )
+    with sims_lock:
+        sims.pop(match_id, None)
+    return rep_report
+
+
+@app.post("/match/{match_id}/tick")
+def advance_match_tick(match_id: int, db: sqlite3.Connection = Depends(db_dep)):
+    """
+    Force-advance the match by one tick.
+    Missing player actions are filled with random defaults.
+    Used by run_season.py for automated matches or as a tick clock.
+    """
     if match_id not in sims:
         raise HTTPException(404, "Match not found or already completed")
     sim = sims[match_id]
+    if sim.match_finished:
+        raise HTTPException(409, "Match already finished")
 
-    if not sim.actions:
-        all_players = list(sim.home_players) + list(sim.away_players)
-        sim.actions = {
-            p: Action(
-                move=[random.uniform(-1, 1), random.uniform(-1, 1)],
-                action=random.choice(["move", "shoot", "pass", "tackle"]),
-            ) for p in all_players
-        }
-
+    # Mark in_progress on first tick
     if sim.tick == 0:
         db.execute(
             "UPDATE matches SET status='in_progress', started_at=? WHERE id=?",
             (datetime.now(timezone.utc).isoformat(), match_id),
         )
 
-    done, tick_events = sim.apply_actions()
+    done, tick_events = sim.advance_tick()
     state = sim.get_state()
+
+    if done:
+        rep_report = _finalize_match(db, match_id, sim)
+        return {**state, "match_over": True, "rep_report": rep_report}
 
     db.execute(
         "UPDATE matches SET tick=?, home_score=?, away_score=? WHERE id=?",
         (state["tick"], state["scores"]["home"], state["scores"]["away"], match_id),
     )
-
-    if done:
-        db.execute(
-            "UPDATE matches SET status='completed', state=?, completed_at=? WHERE id=?",
-            (json.dumps(state), datetime.now(timezone.utc).isoformat(), match_id),
-        )
-        rep_report = _apply_rep_and_stats(db, match_id, sim)
-        del sims[match_id]
-        return {**state, "match_over": True, "rep_report": rep_report}
-
     return {**state, "match_over": False}
 
 
@@ -1057,12 +1230,18 @@ def create_match(
         (home_club, away_club),
     )
     match_id = cursor.lastrowid
-    sims[match_id] = SoccerSim()
+    sim = SoccerSim()
     # Auto-assign contracted agents to player slots
     _auto_assign_agents(db, match_id, home_club, away_club)
     assigned = db.execute(
         "SELECT player_id, agent_id FROM player_agents WHERE match_id=?", (match_id,)
     ).fetchall()
+    # Mark uncontracted slots as auto-filled (random actions each tick)
+    assigned_slots = {r["player_id"] for r in assigned}
+    all_slots      = {f"h{i}" for i in range(5)} | {f"a{i}" for i in range(5)}
+    sim.set_auto_players(all_slots - assigned_slots)
+    with sims_lock:
+        sims[match_id] = sim
     return {
         "match_id":        match_id,
         "status":          "pending",
@@ -1098,12 +1277,41 @@ def submit_action(
     match_id:  int,
     player_id: str,
     action:    Action,
+    db:        sqlite3.Connection = Depends(db_dep),
     agent_id:  str = Depends(verify_agent),
 ):
     if match_id not in sims:
-        raise HTTPException(404, "Match not found")
-    sims[match_id].actions[player_id] = action
-    return {"status": "action_received"}
+        raise HTTPException(404, "Match not found or already completed")
+    sim = sims[match_id]
+    if sim.match_finished:
+        raise HTTPException(409, "Match already finished")
+
+    all_received = sim.submit_action(player_id, action)
+    result: Dict = {"status": "action_received", "tick": sim.tick}
+
+    # Auto-advance when every real agent has submitted
+    if all_received:
+        if sim.tick == 0:
+            db.execute(
+                "UPDATE matches SET status='in_progress', started_at=? WHERE id=?",
+                (datetime.now(timezone.utc).isoformat(), match_id),
+            )
+        done, tick_events = sim.advance_tick()
+        result["tick_advanced"] = True
+        result["new_tick"]     = sim.tick
+
+        state = sim.get_state()
+        if done:
+            rep_report = _finalize_match(db, match_id, sim)
+            result["match_over"]  = True
+            result["rep_report"]  = rep_report
+        else:
+            db.execute(
+                "UPDATE matches SET tick=?, home_score=?, away_score=? WHERE id=?",
+                (state["tick"], state["scores"]["home"], state["scores"]["away"], match_id),
+            )
+
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1120,9 +1328,11 @@ def new_season(db: sqlite3.Connection = Depends(db_dep)):
     if active:
         raise HTTPException(409, f"Season {active['id']} is already active")
 
+    last_num  = db.execute("SELECT MAX(number) AS n FROM seasons").fetchone()
+    next_num  = (last_num["n"] or 0) + 1 if last_num else 1
     cursor    = db.execute(
         "INSERT INTO seasons (number, status, started_at) VALUES (?, 'active', ?)",
-        (1, datetime.now(timezone.utc).isoformat()),
+        (next_num, datetime.now(timezone.utc).isoformat()),
     )
     season_id = cursor.lastrowid
     club_names = [c[0] for c in clubs_data]
@@ -1183,8 +1393,16 @@ def play_fixture(
         (fix["home_club"], fix["away_club"]),
     )
     match_id = cursor.lastrowid
-    sims[match_id] = SoccerSim()
+    sim = SoccerSim()
     _auto_assign_agents(db, match_id, fix["home_club"], fix["away_club"])
+    assigned = db.execute(
+        "SELECT player_id FROM player_agents WHERE match_id=?", (match_id,)
+    ).fetchall()
+    assigned_slots = {r["player_id"] for r in assigned}
+    all_slots      = {f"h{i}" for i in range(5)} | {f"a{i}" for i in range(5)}
+    sim.set_auto_players(all_slots - assigned_slots)
+    with sims_lock:
+        sims[match_id] = sim
     db.execute(
         "UPDATE fixtures SET match_id=?, status='in_progress' WHERE id=?",
         (match_id, fixture_id),
