@@ -1337,7 +1337,24 @@ def new_season(db: sqlite3.Connection = Depends(db_dep)):
     season_id = cursor.lastrowid
     club_names = [c[0] for c in clubs_data]
     count = _generate_fixtures(db, season_id, club_names)
+    # Pre-seed standings rows so GET /standings never needs to write
+    for club_name in club_names:
+        db.execute(
+            "INSERT OR IGNORE INTO club_standings (club, season_id) VALUES (?, ?)",
+            (club_name, season_id),
+        )
     return {"season_id": season_id, "fixture_count": count, "status": "active"}
+
+
+@app.get("/season/active")
+def get_active_season(db: sqlite3.Connection = Depends(db_dep)):
+    """Return the currently active season, or 404."""
+    row = db.execute(
+        "SELECT id, number, status, started_at FROM seasons WHERE status='active' ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    if not row:
+        raise HTTPException(404, "No active season")
+    return dict(row)
 
 
 @app.get("/season/{season_id}/fixtures")
@@ -1421,12 +1438,6 @@ def get_standings(season_id: int, db: sqlite3.Connection = Depends(db_dep)):
     Full club league table sorted by points DESC, goal_diff DESC, goals_for DESC.
     Clubs with no matches played are included with all zeros.
     """
-    # Ensure all 24 clubs appear (even those with 0 matches)
-    for club_name, _ in clubs_data:
-        db.execute(
-            "INSERT OR IGNORE INTO club_standings (club, season_id) VALUES (?, ?)",
-            (club_name, season_id),
-        )
     rows = db.execute(
         """SELECT club, played, won, drawn, lost,
                   goals_for, goals_against,
