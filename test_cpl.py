@@ -258,6 +258,16 @@ def T_season_dupe():
 test("POST /season/new  duplicate → 409", T_season_dupe)
 
 
+def T_season_active():
+    r = req("get", "/season/active")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["id"] == season_id
+    assert body["status"] == "active"
+    return f"id={body['id']} number={body.get('number')}"
+test("GET /season/active  returns current season", T_season_active)
+
+
 # ── STEP 2 + 6: RUN MATCH TO COMPLETION ──────────────────────────────────────
 print("\n── STEP 2 & 6: RUN MATCH (pass rep + MOTM) ─────────────────")
 
@@ -281,7 +291,7 @@ def T_run_match():
     motm_agent = next((a for a, v in updates.items() if v.get("motm")), None)
     score = body.get("scores", {})
     return f"score={score['home']}-{score['away']} | passes credited ✓ | MOTM={motm_agent}"
-test("GET /match/{id}/state  run to completion", T_run_match)
+test("POST /match/{id}/tick  run to completion", T_run_match)
 
 
 def T_stats_after_match():
