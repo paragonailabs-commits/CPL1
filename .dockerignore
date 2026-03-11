@@ -1,0 +1,26 @@
+# Ignore Python artifacts
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+
+# Local database & keys (production uses volume mount)
+cpl.db
+*.key
+
+# IDE / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Git
+.git/
+.gitignore
+
+# Test / dev only files
+test_cpl.py
+
+# Docker build context exclusions
+*.md

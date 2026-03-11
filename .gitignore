@@ -8,3 +8,7 @@ cpl.db
 dist/
 build/
 .vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
