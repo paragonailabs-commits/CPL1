@@ -10,7 +10,7 @@ import threading
 import numpy as np
 from contextlib import contextmanager, asynccontextmanager
 from datetime import datetime, timezone
-from typing import Dict, List, Optional, Tuple, Generator
+from typing import Any, Dict, List, Optional, Tuple, Generator
 from pydantic import BaseModel
 from fastapi import FastAPI, HTTPException, Depends, Header, Request
 from fastapi.responses import FileResponse
@@ -30,40 +30,120 @@ PORT     = int(os.getenv("PORT", "8000"))
 DATABASE = os.getenv("CPL_DB", "cpl.db")
 ALLOWED_ORIGINS = os.getenv("CORS_ORIGINS", "*").split(",")
 
+# PostgreSQL / Supabase  ─────────────────────────────────────────────────────
+# Set DATABASE_URL to a postgres:// connection string to use PostgreSQL.
+# When unset, SQLite (cpl.db) is used for local development.
+DATABASE_URL = os.getenv("DATABASE_URL")
+USE_PG = bool(DATABASE_URL)
+
+if USE_PG:
+    import psycopg2
+    import psycopg2.extras
+
 # ---------------------------------------------------------------------------
-# Database layer
+# Database layer  (SQLite + PostgreSQL dual backend)
 # ---------------------------------------------------------------------------
+
+
+def _pg_sql(sql: str) -> str:
+    """Translate SQLite-flavoured SQL to PostgreSQL on the fly."""
+    s = sql
+    s = s.replace("?", "%s")
+    s = s.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY")
+    if "INSERT OR IGNORE" in s:
+        s = s.replace("INSERT OR IGNORE", "INSERT")
+        s = s.rstrip().rstrip(";") + " ON CONFLICT DO NOTHING"
+    return s
+
+
+class _PGCursor:
+    """Thin wrapper so psycopg2 cursors behave like sqlite3 cursors."""
+
+    def __init__(self, cur):
+        self._cur = cur
+        self.lastrowid = None          # use _insert_returning_id() instead
+
+    def fetchone(self):
+        try:
+            return self._cur.fetchone()
+        except Exception:
+            return None
+
+    def fetchall(self):
+        try:
+            return self._cur.fetchall()
+        except Exception:
+            return []
+
+
+class _PGConn:
+    """Wraps psycopg2 connection to match sqlite3.Connection.execute() API."""
+
+    def __init__(self, raw):
+        self._raw = raw
+
+    def execute(self, sql, params=None):
+        cur = self._raw.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+        cur.execute(_pg_sql(sql), params or ())
+        return _PGCursor(cur)
+
+    def close(self):
+        self._raw.close()
 
 
 @contextmanager
-def get_db() -> Generator[sqlite3.Connection, None, None]:
-    conn = sqlite3.connect(
-        DATABASE,
-        isolation_level=None,
-        detect_types=sqlite3.PARSE_DECLTYPES,
-        check_same_thread=False,   # allow FastAPI to close conn in any thread
-    )
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")   # concurrent reads + writes
-    conn.execute("PRAGMA busy_timeout=5000;")  # wait up to 5s on lock
-    conn.execute("PRAGMA foreign_keys=ON;")
-    try:
-        conn.execute("BEGIN")
-        yield conn
-        conn.execute("COMMIT")
-    except Exception:
+def get_db():
+    """Yield a connection (SQLite or PostgreSQL) inside a transaction."""
+    if USE_PG:
+        raw = psycopg2.connect(DATABASE_URL)
+        conn = _PGConn(raw)
         try:
-            conn.execute("ROLLBACK")
+            yield conn
+            raw.commit()
         except Exception:
-            pass
-        raise
-    finally:
-        conn.close()
+            raw.rollback()
+            raise
+        finally:
+            raw.close()
+    else:
+        raw = sqlite3.connect(
+            DATABASE,
+            isolation_level=None,
+            detect_types=sqlite3.PARSE_DECLTYPES,
+            check_same_thread=False,
+        )
+        raw.row_factory = sqlite3.Row
+        raw.execute("PRAGMA journal_mode=WAL;")
+        raw.execute("PRAGMA busy_timeout=5000;")
+        raw.execute("PRAGMA foreign_keys=ON;")
+        try:
+            raw.execute("BEGIN")
+            yield raw
+            raw.execute("COMMIT")
+        except Exception:
+            try:
+                raw.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        finally:
+            raw.close()
 
 
-def db_dep() -> Generator[sqlite3.Connection, None, None]:
+def db_dep():
     with get_db() as db:
         yield db
+
+
+def _insert_returning_id(db, sql: str, params=None) -> int:
+    """Execute INSERT and return the auto-generated id.
+    Works with both SQLite (cursor.lastrowid) and PostgreSQL (RETURNING id)."""
+    if USE_PG:
+        pg_sql = _pg_sql(sql).rstrip().rstrip(";") + " RETURNING id"
+        row = db.execute(pg_sql, params).fetchone()
+        return row["id"]
+    cur = db.execute(sql, params)
+    return cur.lastrowid
 
 
 # ---------------------------------------------------------------------------
@@ -72,7 +152,7 @@ def db_dep() -> Generator[sqlite3.Connection, None, None]:
 
 def verify_agent(
     x_api_key: str = Header(..., description="API key from POST /register"),
-    db: sqlite3.Connection = Depends(db_dep),
+    db=Depends(db_dep),
 ) -> str:
     """
     Validate X-API-Key header.  Returns the agent_id on success.
@@ -144,7 +224,7 @@ clubs_data = [
 positions = ["GK", "DF", "MF", "FW", "ST"]
 
 
-def _seed(db: sqlite3.Connection) -> None:
+def _seed(db) -> None:
     for club_name, alias in clubs_data:
         db.execute(
             "INSERT OR IGNORE INTO clubs (name, alias) VALUES (?, ?)",
@@ -176,6 +256,32 @@ def _migrate() -> None:
          which caused IntegrityError when matches were played before a season
          was created. Uses the rename-recreate pattern (SQLite has no DROP FK).
     """
+    # ── PostgreSQL path ───────────────────────────────────────────────────
+    if USE_PG:
+        conn = psycopg2.connect(DATABASE_URL)
+        try:
+            cur = conn.cursor()
+            for table, col_name, col_def in [
+                ("agents",       "api_key", "TEXT"),
+                ("player_stats", "passes",  "INTEGER DEFAULT 0"),
+                ("player_stats", "motm",    "INTEGER DEFAULT 0"),
+            ]:
+                cur.execute(
+                    "SELECT 1 FROM information_schema.columns "
+                    "WHERE table_name=%s AND column_name=%s",
+                    (table, col_name),
+                )
+                if not cur.fetchone():
+                    try:
+                        cur.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
+                        conn.commit()
+                    except Exception:
+                        conn.rollback()
+        finally:
+            conn.close()
+        return
+
+    # ── SQLite path ───────────────────────────────────────────────────────
     conn = sqlite3.connect(DATABASE)
     conn.row_factory = sqlite3.Row
     try:
@@ -968,7 +1074,7 @@ def serve_dashboard():
 
 
 @app.post("/register")
-def register(agent_id: str, db: sqlite3.Connection = Depends(db_dep)):
+def register(agent_id: str, db=Depends(db_dep)):
     """Register a new agent. Returns a one-time api_key — store it, it won't be shown again."""
     existing = db.execute("SELECT api_key FROM agents WHERE id=?", (agent_id,)).fetchone()
     if existing:
@@ -983,20 +1089,20 @@ def register(agent_id: str, db: sqlite3.Connection = Depends(db_dep)):
 
 
 @app.get("/clubs")
-def get_clubs(db: sqlite3.Connection = Depends(db_dep)):
+def get_clubs(db=Depends(db_dep)):
     rows = db.execute("SELECT name, alias FROM clubs").fetchall()
     return [{"name": r["name"], "alias": r["alias"]} for r in rows]
 
 
 @app.get("/contracts")
-def get_contracts(db: sqlite3.Connection = Depends(db_dep)):
+def get_contracts(db=Depends(db_dep)):
     rows = db.execute("SELECT id, club, pos, salary FROM contracts").fetchall()
     return [{"id": r["id"], "club": r["club"], "pos": r["pos"],
              "salary_range": [r["salary"] * 0.8, r["salary"] * 1.2]} for r in rows]
 
 
 @app.get("/contracts/open")
-def get_open_contracts(db: sqlite3.Connection = Depends(db_dep)):
+def get_open_contracts(db=Depends(db_dep)):
     """Returns only positions not yet filled by a signed_contracts row."""
     rows = db.execute(
         """SELECT c.id, c.club, c.pos, c.salary
@@ -1012,7 +1118,7 @@ def get_open_contracts(db: sqlite3.Connection = Depends(db_dep)):
 
 
 @app.get("/agent/{agent_id}/contract")
-def get_agent_contract(agent_id: str, db: sqlite3.Connection = Depends(db_dep)):
+def get_agent_contract(agent_id: str, db=Depends(db_dep)):
     row = db.execute(
         "SELECT * FROM signed_contracts WHERE agent_id=? AND status='active'",
         (agent_id,),
@@ -1023,7 +1129,7 @@ def get_agent_contract(agent_id: str, db: sqlite3.Connection = Depends(db_dep)):
 
 
 @app.get("/agent/{agent_id}/stats")
-def get_agent_stats(agent_id: str, db: sqlite3.Connection = Depends(db_dep)):
+def get_agent_stats(agent_id: str, db=Depends(db_dep)):
     agent = db.execute("SELECT id, rep, points FROM agents WHERE id=?", (agent_id,)).fetchone()
     if not agent:
         raise HTTPException(404, "Agent not found")
@@ -1046,7 +1152,7 @@ def get_agent_stats(agent_id: str, db: sqlite3.Connection = Depends(db_dep)):
 
 
 @app.get("/matches")
-def list_matches(status: Optional[str] = None, db: sqlite3.Connection = Depends(db_dep)):
+def list_matches(status: Optional[str] = None, db=Depends(db_dep)):
     if status:
         rows = db.execute(
             "SELECT id,home,away,status,tick,home_score,away_score,started_at,completed_at FROM matches WHERE status=? ORDER BY id DESC",
@@ -1060,7 +1166,7 @@ def list_matches(status: Optional[str] = None, db: sqlite3.Connection = Depends(
 
 
 @app.get("/match/{match_id}")
-def get_match(match_id: int, db: sqlite3.Connection = Depends(db_dep)):
+def get_match(match_id: int, db=Depends(db_dep)):
     row = db.execute(
         "SELECT id,home,away,status,tick,home_score,away_score,state,started_at,completed_at FROM matches WHERE id=?",
         (match_id,),
@@ -1103,7 +1209,7 @@ def get_state(request: Request, match_id: int):
 
 
 @app.get("/match/{match_id}/events")
-def get_match_events(match_id: int, db: sqlite3.Connection = Depends(db_dep)):
+def get_match_events(match_id: int, db=Depends(db_dep)):
     """All events for a match (goals, assists, passes, tackles, motm)."""
     rows = db.execute(
         """SELECT id, match_id, tick, event_type, agent_id, team
@@ -1114,7 +1220,7 @@ def get_match_events(match_id: int, db: sqlite3.Connection = Depends(db_dep)):
 
 
 def _finalize_match(
-    db: sqlite3.Connection, match_id: int, sim: SoccerSim
+    db, match_id: int, sim: SoccerSim
 ) -> Dict:
     """Complete a match: persist state, apply rep/stats, update fixtures, clean up."""
     state = sim.get_state()
@@ -1137,7 +1243,7 @@ def _finalize_match(
 
 
 @app.post("/match/{match_id}/tick")
-def advance_match_tick(match_id: int, db: sqlite3.Connection = Depends(db_dep)):
+def advance_match_tick(match_id: int, db=Depends(db_dep)):
     """
     Force-advance the match by one tick.
     Missing player actions are filled with random defaults.
@@ -1178,8 +1284,8 @@ def advance_match_tick(match_id: int, db: sqlite3.Connection = Depends(db_dep)):
 def bid(
     contract_id: int,
     max_salary:  int,
-    db:         sqlite3.Connection = Depends(db_dep),
-    agent_id:   str                = Depends(verify_agent),
+    db=Depends(db_dep),
+    agent_id:   str = Depends(verify_agent),
 ):
     """
     Sign a contract for a position.
@@ -1233,8 +1339,8 @@ def bid(
 @app.post("/contract/{contract_id}/release")
 def release_contract(
     contract_id: int,
-    db:          sqlite3.Connection = Depends(db_dep),
-    agent_id:    str                = Depends(verify_agent),
+    db=Depends(db_dep),
+    agent_id: str = Depends(verify_agent),
 ):
     """Release an agent from their current contract (sets status='released')."""
     row = db.execute(
@@ -1254,13 +1360,13 @@ def release_contract(
 def create_match(
     home_club: str,
     away_club: str,
-    db:        sqlite3.Connection = Depends(db_dep),
+    db=Depends(db_dep),
 ):
-    cursor   = db.execute(
+    match_id = _insert_returning_id(
+        db,
         "INSERT INTO matches (home, away, status) VALUES (?, ?, 'pending')",
         (home_club, away_club),
     )
-    match_id = cursor.lastrowid
     sim = SoccerSim()
     # Auto-assign contracted agents to player slots
     _auto_assign_agents(db, match_id, home_club, away_club)
@@ -1285,7 +1391,7 @@ def assign_player(
     match_id:  int,
     player_id: str,
     agent_id:  str,
-    db:        sqlite3.Connection = Depends(db_dep),
+    db=Depends(db_dep),
 ):
     """Manually assign an agent to a player slot (override auto-assignment)."""
     if match_id not in sims:
@@ -1308,7 +1414,7 @@ def submit_action(
     match_id:  int,
     player_id: str,
     action:    Action,
-    db:        sqlite3.Connection = Depends(db_dep),
+    db=Depends(db_dep),
     agent_id:  str = Depends(verify_agent),
 ):
     if match_id not in sims:
@@ -1350,7 +1456,7 @@ def submit_action(
 # ---------------------------------------------------------------------------
 
 @app.post("/season/new")
-def new_season(db: sqlite3.Connection = Depends(db_dep)):
+def new_season(db=Depends(db_dep)):
     """
     Create a new season and generate the full 552-fixture round-robin schedule
     for all 24 clubs. Returns immediately if a season is already active.
@@ -1361,11 +1467,11 @@ def new_season(db: sqlite3.Connection = Depends(db_dep)):
 
     last_num  = db.execute("SELECT MAX(number) AS n FROM seasons").fetchone()
     next_num  = (last_num["n"] or 0) + 1 if last_num else 1
-    cursor    = db.execute(
+    season_id = _insert_returning_id(
+        db,
         "INSERT INTO seasons (number, status, started_at) VALUES (?, 'active', ?)",
         (next_num, datetime.now(timezone.utc).isoformat()),
     )
-    season_id = cursor.lastrowid
     club_names = [c[0] for c in clubs_data]
     count = _generate_fixtures(db, season_id, club_names)
     # Pre-seed standings rows so GET /standings never needs to write
@@ -1378,7 +1484,7 @@ def new_season(db: sqlite3.Connection = Depends(db_dep)):
 
 
 @app.get("/season/active")
-def get_active_season(db: sqlite3.Connection = Depends(db_dep)):
+def get_active_season(db=Depends(db_dep)):
     """Return the currently active season, or 404."""
     row = db.execute(
         "SELECT id, number, status, started_at FROM seasons WHERE status='active' ORDER BY id DESC LIMIT 1"
@@ -1393,7 +1499,7 @@ def get_fixtures(
     season_id: int,
     matchday:  Optional[int] = None,
     club:      Optional[str] = None,
-    db:        sqlite3.Connection = Depends(db_dep),
+    db=Depends(db_dep),
 ):
     q = "SELECT * FROM fixtures WHERE season_id=?"
     params: list = [season_id]
@@ -1407,7 +1513,7 @@ def get_fixtures(
 
 
 @app.get("/season/{season_id}/fixtures/next")
-def get_next_fixtures(season_id: int, db: sqlite3.Connection = Depends(db_dep)):
+def get_next_fixtures(season_id: int, db=Depends(db_dep)):
     """Returns the next unplayed matchday's fixtures."""
     row = db.execute(
         "SELECT MIN(matchday) as md FROM fixtures WHERE season_id=? AND status='scheduled'",
@@ -1426,7 +1532,7 @@ def get_next_fixtures(season_id: int, db: sqlite3.Connection = Depends(db_dep)):
 def play_fixture(
     season_id:  int,
     fixture_id: int,
-    db:         sqlite3.Connection = Depends(db_dep),
+    db=Depends(db_dep),
 ):
     """Create the match for a fixture and mark it in_progress."""
     fix = db.execute("SELECT * FROM fixtures WHERE id=? AND season_id=?",
@@ -1436,11 +1542,11 @@ def play_fixture(
     if fix["status"] != "scheduled":
         raise HTTPException(409, f"Fixture already {fix['status']}")
 
-    cursor   = db.execute(
+    match_id = _insert_returning_id(
+        db,
         "INSERT INTO matches (home, away, status) VALUES (?, ?, 'pending')",
         (fix["home_club"], fix["away_club"]),
     )
-    match_id = cursor.lastrowid
     sim = SoccerSim()
     _auto_assign_agents(db, match_id, fix["home_club"], fix["away_club"])
     assigned = db.execute(
@@ -1464,7 +1570,7 @@ def play_fixture(
 # ---------------------------------------------------------------------------
 
 @app.get("/season/{season_id}/standings")
-def get_standings(season_id: int, db: sqlite3.Connection = Depends(db_dep)):
+def get_standings(season_id: int, db=Depends(db_dep)):
     """
     Full club league table sorted by points DESC, goal_diff DESC, goals_for DESC.
     Clubs with no matches played are included with all zeros.
@@ -1483,7 +1589,7 @@ def get_standings(season_id: int, db: sqlite3.Connection = Depends(db_dep)):
 
 
 @app.get("/leaderboard")
-def get_leaderboard(db: sqlite3.Connection = Depends(db_dep)):
+def get_leaderboard(db=Depends(db_dep)):
     """Top 20 agents by reputation, with their key career stats."""
     rows = db.execute(
         """SELECT a.id, a.rep, a.points,
