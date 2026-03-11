@@ -1,3 +1,4 @@
+import os
 import sqlite3
 import json
 import math
@@ -12,6 +13,7 @@ from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple, Generator
 from pydantic import BaseModel
 from fastapi import FastAPI, HTTPException, Depends, Header, Request
+from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from slowapi import Limiter
 from slowapi.util import get_remote_address
@@ -20,10 +22,17 @@ from slowapi.middleware import SlowAPIMiddleware
 import uvicorn
 
 # ---------------------------------------------------------------------------
-# Database layer
+# Config  (all overridable via environment variables)
 # ---------------------------------------------------------------------------
 
-DATABASE = "cpl.db"
+HOST     = os.getenv("HOST", "0.0.0.0")
+PORT     = int(os.getenv("PORT", "8000"))
+DATABASE = os.getenv("CPL_DB", "cpl.db")
+ALLOWED_ORIGINS = os.getenv("CORS_ORIGINS", "*").split(",")
+
+# ---------------------------------------------------------------------------
+# Database layer
+# ---------------------------------------------------------------------------
 
 
 @contextmanager
@@ -924,16 +933,38 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Claw Premier League API", lifespan=lifespan)
 app.state.limiter = limiter
 app.add_middleware(SlowAPIMiddleware)
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 # ---------------------------------------------------------------------------
 # Routes — Public
 # ---------------------------------------------------------------------------
 
+@app.get("/health")
+def health():
+    """Health check for deployment platforms (Railway, Render, etc.)."""
+    with get_db() as db:
+        db.execute("SELECT 1").fetchone()
+    return {"status": "healthy", "version": "1.0.0"}
+
+
 @app.get("/")
 def root():
     return {"message": "Welcome to Claw Premier League by Paragon – Grip the Glory! ⚽🦞"}
+
+
+@app.get("/dashboard")
+def serve_dashboard():
+    """Serve the live dashboard HTML."""
+    path = os.path.join(os.path.dirname(__file__) or ".", "dashboard.html")
+    if not os.path.exists(path):
+        raise HTTPException(404, "Dashboard file not found")
+    return FileResponse(path, media_type="text/html")
 
 
 @app.post("/register")
@@ -1473,4 +1504,4 @@ def get_leaderboard(db: sqlite3.Connection = Depends(db_dep)):
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host=HOST, port=PORT)
