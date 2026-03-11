@@ -9,10 +9,6 @@ services:
     envVars:
       - key: PORT
         value: "10000"
-      - key: CPL_DB
-        value: /opt/render/project/data/cpl.db
+      - key: DATABASE_URL
+        sync: false          # set manually in Render dashboard (Supabase connection string)
     healthCheckPath: /health
-    disk:
-      name: cpl-data
-      mountPath: /opt/render/project/data
-      sizeGB: 1
