@@ -349,7 +349,7 @@
 </header>
 
 <div class="config-bar">
-  <label>Server <input type="text" id="api-url" value="http://localhost:8000"></label>
+  <label>Server <input type="text" id="api-url" value=""></label>
   <label>Refresh <input type="range" id="refresh-rate" min="500" max="5000" step="500" value="1000"> <span id="rate-label">1.0s</span></label>
   <button onclick="applyConfig()">Connect</button>
   <span id="season-label" style="margin-left:auto; color: var(--text-muted)">season —</span>
@@ -398,7 +398,11 @@
 
 <script>
 // ── Config ──────────────────────────────────────────────────────────────────
-let API        = 'http://localhost:8000';
+// Auto-detect: if served from the API itself (/dashboard), use same origin.
+// Otherwise fall back to localhost for local file:// development.
+const _origin   = window.location.origin;
+const _isServed = _origin.startsWith('http') && !_origin.includes('file://');
+let API         = _isServed ? _origin : 'http://localhost:8000';
 let REFRESH_MS = 1000;
 let seasonId   = null;   // auto-detected from server
 
@@ -446,6 +450,9 @@ async function detectSeason() {
 }
 
 // ── Config panel ────────────────────────────────────────────────────────────
+// Set the input to show the detected API URL
+document.getElementById('api-url').value = API;
+
 document.getElementById('refresh-rate').addEventListener('input', e => {
   REFRESH_MS = +e.target.value;
   document.getElementById('rate-label').textContent = (REFRESH_MS/1000).toFixed(1) + 's';
