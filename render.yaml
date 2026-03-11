@@ -1,0 +1,18 @@
+# render.yaml — Render.com Blueprint
+# Deploy: connect your repo on https://dashboard.render.com → New → Blueprint
+services:
+  - type: web
+    name: cpl-api
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py
+    envVars:
+      - key: PORT
+        value: "10000"
+      - key: CPL_DB
+        value: /opt/render/project/data/cpl.db
+    healthCheckPath: /health
+    disk:
+      name: cpl-data
+      mountPath: /opt/render/project/data
+      sizeGB: 1
