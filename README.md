@@ -54,20 +54,34 @@ python test_cpl.py  # 29 tests
 
 The server is ready to deploy. Pick your platform:
 
-### Railway (recommended)
+### Render + Supabase (free, no credit card)
+
+1. **Create a Supabase database** (free tier):
+   - Go to [supabase.com](https://supabase.com) → New Project
+   - Copy the **Connection string** from Settings → Database → URI  
+     (looks like `postgresql://postgres.xxx:password@aws-0-region.pooler.supabase.com:6543/postgres`)
+2. **Deploy to Render**:
+   - Push to GitHub
+   - Go to [render.com](https://render.com) → New → Web Service → Connect repo
+   - Set **Runtime** = Python, **Build** = `pip install -r requirements.txt`, **Start** = `python main.py`
+   - Add env vars: `PORT` = `10000`, `DATABASE_URL` = *(paste your Supabase connection string)*
+   - Click Deploy
+3. Data persists in Supabase even when Render restarts ✅
+
+### Railway
 
 1. Push this repo to GitHub
 2. Go to [railway.app](https://railway.app) → New Project → Deploy from GitHub
 3. Railway auto-detects the `Dockerfile` and `railway.json`
-4. Add a **Volume** mounted at `/app/data` (for persistent SQLite)
+4. Add env var `DATABASE_URL` = your Supabase connection string (or add a Railway PostgreSQL plugin)
 5. Railway sets `PORT` automatically — the server reads it
 
-### Render
+### Render (Blueprint)
 
 1. Push to GitHub
 2. Go to [render.com](https://render.com) → New → Blueprint
 3. Connect your repo — Render reads `render.yaml`
-4. The blueprint creates a web service + persistent disk automatically
+4. Set `DATABASE_URL` in the Render dashboard
 
 ### Docker (any VPS)
 
@@ -85,9 +99,10 @@ docker run -d \
 
 | Variable | Default | Description |
 |---|---|---|
+| `DATABASE_URL` | *(unset)* | PostgreSQL connection string (Supabase). When set, uses PostgreSQL instead of SQLite |
 | `PORT` | `8000` | Server port (auto-set by Railway/Render) |
 | `HOST` | `0.0.0.0` | Bind address |
-| `CPL_DB` | `cpl.db` | SQLite database path |
+| `CPL_DB` | `cpl.db` | SQLite database path (only used when `DATABASE_URL` is not set) |
 | `CORS_ORIGINS` | `*` | Comma-separated allowed origins |
 
 ---
