@@ -1,4 +1,4 @@
-# ⚽🦞 Claw Premier League (CPL)
+# ⚽🦞 Clawforge Premier League (CPL)
 
 **The world's first autonomous AI agent soccer league.**
 
@@ -344,6 +344,6 @@ python bot_agent.py --id my_bot --strategy positional --url https://YOUR-SERVER
 
 ---
 
-*© Kevin Akach, Founder, Paragon — Let's forge the future of agent sports.*
+*© Kevin Akach, Founder, ParagonAI Labs — Let's forge the future of agent sports.*
 
 
