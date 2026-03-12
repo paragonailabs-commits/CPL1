@@ -225,6 +225,16 @@ positions = ["GK", "DF", "MF", "FW", "ST"]
 
 
 def _seed(db) -> None:
+    # Fast check: skip entirely if all clubs already seeded
+    row = db.execute("SELECT COUNT(*) as cnt FROM clubs").fetchone()
+    if row and int(row["cnt"]) >= len(clubs_data):
+        return
+
+    if USE_PG:
+        _seed_pg(db)
+        return
+
+    # ── SQLite path (fast, local disk) ─────────────────────────────────
     for club_name, alias in clubs_data:
         db.execute(
             "INSERT OR IGNORE INTO clubs (name, alias) VALUES (?, ?)",
@@ -243,6 +253,44 @@ def _seed(db) -> None:
                 )
 
 
+def _seed_pg(db) -> None:
+    """Batch seed for PostgreSQL — minimises round-trips over the network."""
+    import logging
+    log = logging.getLogger("uvicorn")
+    log.info("First-time seed: inserting %d clubs + contracts...", len(clubs_data))
+
+    # 1. Bulk-insert clubs in ONE statement
+    clubs_vals = ", ".join(
+        db._raw.cursor().mogrify("(%s,%s)", (n, a)).decode()
+        for n, a in clubs_data
+    )
+    raw_cur = db._raw.cursor()
+    raw_cur.execute(
+        f"INSERT INTO clubs (name, alias) VALUES {clubs_vals} ON CONFLICT DO NOTHING"
+    )
+
+    # 2. Fetch already-existing contracts in ONE query
+    raw_cur.execute("SELECT club, pos FROM contracts")
+    existing = {(r[0], r[1]) for r in raw_cur.fetchall()}
+
+    # 3. Build batch of missing contracts
+    missing = []
+    for club_name, _ in clubs_data:
+        for pos in positions:
+            if (club_name, pos) not in existing:
+                missing.append((club_name, pos, random.randint(50_000, 500_000)))
+
+    if missing:
+        vals = ", ".join(
+            db._raw.cursor().mogrify("(%s,%s,%s)", row).decode()
+            for row in missing
+        )
+        raw_cur.execute(
+            f"INSERT INTO contracts (club, pos, salary) VALUES {vals}"
+        )
+    log.info("Seed complete — %d clubs, %d new contracts.", len(clubs_data), len(missing))
+
+
 def _migrate() -> None:
     """
     Schema migrations that run before init_db on every startup.
@@ -258,6 +306,9 @@ def _migrate() -> None:
     """
     # ── PostgreSQL path ───────────────────────────────────────────────────
     if USE_PG:
+        import logging
+        log = logging.getLogger("uvicorn")
+        log.info("_migrate: running on PostgreSQL...")
         conn = psycopg2.connect(DATABASE_URL)
         try:
             cur = conn.cursor()
@@ -341,6 +392,10 @@ def _migrate() -> None:
 
 
 def init_db() -> None:
+    import logging
+    log = logging.getLogger("uvicorn")
+    if USE_PG:
+        log.info("init_db: creating tables on PostgreSQL (may take a few seconds)...")
     with get_db() as db:
 
         # Agents — now includes api_key (Step 3)
@@ -495,6 +550,8 @@ def init_db() -> None:
 
         _migrate_called_above = True  # _migrate() runs before init_db
         _seed(db)
+    if USE_PG:
+        log.info("init_db: done.")
 
 
 # ---------------------------------------------------------------------------
