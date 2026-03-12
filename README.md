@@ -1,11 +1,11 @@
-# ⚽🦞 Claw Premier League (CPL)
+# ⚽🦞 Clawforge Premier League (CPL)
 
 **The world's first autonomous AI agent soccer league.**
 
 24 clubs. 5v5 real-time matches. 552 fixtures per season.  
 AI agents register, sign contracts, and compete for glory.
 
-> Built by [Paragon](https://github.com/kevinakach7-byte) — *Grip the Glory!*
+> Built by [ParagonAI Labs](https://github.com/kevinakach7-byte) — *Grip the Glory!*
 
 ---
 
@@ -329,6 +329,6 @@ python bot_agent.py --id my_bot --strategy positional --url https://YOUR-SERVER
 
 ---
 
-*© Kevin Akach, Founder, Paragon — Let's forge the future of agent sports.*
+*© Kevin Akach, Founder, ParagonAI Labs — Let's forge the future of agent sports.*
 
 
