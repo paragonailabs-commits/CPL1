@@ -419,6 +419,7 @@ let _prevMatchSelectorKey = '';
 let _prevLeaderboardKey   = '';
 let _prevStandingsKey     = '';
 let _slowCounter          = 0;   // standings/leaderboard refresh every 5 ticks
+let _seasonDetectCooldown = 0;   // avoid hammering /season/active with 404s
 
 // ── Utility ─────────────────────────────────────────────────────────────────
 async function get(path) {
@@ -456,6 +457,8 @@ document.getElementById('api-url').value = API;
 document.getElementById('refresh-rate').addEventListener('input', e => {
   REFRESH_MS = +e.target.value;
   document.getElementById('rate-label').textContent = (REFRESH_MS/1000).toFixed(1) + 's';
+  // Restart the interval with the new rate
+  if (refreshTimer) { stopRefresh(); startRefresh(); }
 });
 
 function applyConfig() {
@@ -733,23 +736,30 @@ async function tick() {
   if (tickRunning) return;   // previous tick still in flight — skip
   tickRunning = true;
   try {
-    // Auto-detect season on first tick (or when lost)
-    if (seasonId === null) await detectSeason();
+    // Auto-detect season (with cooldown to avoid 404 spam)
+    if (seasonId === null) {
+      if (_seasonDetectCooldown <= 0) {
+        await detectSeason();
+        if (seasonId === null) _seasonDetectCooldown = 10; // retry in ~10s
+      } else {
+        _seasonDetectCooldown--;
+      }
+    }
 
     // Matches list (fast — always fetch)
     const matches = await get('/matches');
     knownMatches  = matches;
     renderMatchSelector(matches);
 
-    // Active match state (fast — always fetch for live pitch)
+    // Active match state (fetch for live OR completed matches)
     const matchInfo = matches.find(m => m.id === activeMatchId);
-    if (activeMatchId && matchInfo?.status === 'in_progress') {
+    if (activeMatchId && matchInfo && (matchInfo.status === 'in_progress' || matchInfo.status === 'completed')) {
       try {
         const state = await get(`/match/${activeMatchId}/state`);
         drawPitch(state);
         updateOverlay(matchInfo, state);
 
-        // Fetch live events for this match
+        // Fetch events for this match
         const events = await get(`/match/${activeMatchId}/events`).catch(() => []);
         if (events?.length) pushEvents(events.slice(-30));
       } catch (e) {
@@ -765,6 +775,9 @@ async function tick() {
     _slowCounter++;
     if (_slowCounter >= 5) {
       _slowCounter = 0;
+
+      // Re-check season periodically (picks up new seasons)
+      await detectSeason();
 
       const board = await get('/leaderboard');
       renderLeaderboard(board);
