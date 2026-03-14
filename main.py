@@ -1667,4 +1667,5 @@ def get_leaderboard(db=Depends(db_dep)):
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
+    print(f"🦞 CPL starting — host={HOST} port={PORT} db={'PostgreSQL' if USE_PG else 'SQLite'}")
     uvicorn.run(app, host=HOST, port=PORT)
