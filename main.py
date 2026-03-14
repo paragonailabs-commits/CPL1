@@ -30,6 +30,10 @@ PORT     = int(os.getenv("PORT", "8000"))
 DATABASE = os.getenv("CPL_DB", "cpl.db")
 ALLOWED_ORIGINS = os.getenv("CORS_ORIGINS", "*").split(",")
 
+# Admin secret — set ADMIN_KEY env var to protect season/match management.
+# When unset, admin endpoints are open (local dev / CI).
+ADMIN_KEY = os.getenv("ADMIN_KEY")
+
 # PostgreSQL / Supabase  ─────────────────────────────────────────────────────
 # Set DATABASE_URL to a postgres:// connection string to use PostgreSQL.
 # When unset, SQLite (cpl.db) is used for local development.
@@ -165,6 +169,20 @@ def verify_agent(
     if not row:
         raise HTTPException(401, "Invalid or missing API key")
     return row["id"]
+
+
+# ---------------------------------------------------------------------------
+# Admin auth dependency
+# ---------------------------------------------------------------------------
+
+def verify_admin(
+    x_admin_key: Optional[str] = Header(None, description="Admin secret for management endpoints"),
+):
+    """Guard season/match management.  Skipped when ADMIN_KEY is not configured."""
+    if ADMIN_KEY is None:
+        return  # open in dev / CI
+    if x_admin_key != ADMIN_KEY:
+        raise HTTPException(403, "Forbidden — invalid or missing X-Admin-Key")
 
 
 # ---------------------------------------------------------------------------
@@ -1131,7 +1149,8 @@ def serve_dashboard():
 
 
 @app.post("/register")
-def register(agent_id: str, db=Depends(db_dep)):
+@limiter.limit("30/minute")
+def register(request: Request, agent_id: str, db=Depends(db_dep)):
     """Register a new agent. Returns a one-time api_key — store it, it won't be shown again."""
     existing = db.execute("SELECT api_key FROM agents WHERE id=?", (agent_id,)).fetchone()
     if existing:
@@ -1418,6 +1437,7 @@ def create_match(
     home_club: str,
     away_club: str,
     db=Depends(db_dep),
+    _admin=Depends(verify_admin),
 ):
     match_id = _insert_returning_id(
         db,
@@ -1513,7 +1533,7 @@ def submit_action(
 # ---------------------------------------------------------------------------
 
 @app.post("/season/new")
-def new_season(db=Depends(db_dep)):
+def new_season(db=Depends(db_dep), _admin=Depends(verify_admin)):
     """
     Create a new season and generate the full 552-fixture round-robin schedule
     for all 24 clubs. Returns immediately if a season is already active.
@@ -1590,6 +1610,7 @@ def play_fixture(
     season_id:  int,
     fixture_id: int,
     db=Depends(db_dep),
+    _admin=Depends(verify_admin),
 ):
     """Create the match for a fixture and mark it in_progress."""
     fix = db.execute("SELECT * FROM fixtures WHERE id=? AND season_id=?",

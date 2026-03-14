@@ -1,0 +1,39 @@
+name: CPL CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Start server
+        run: |
+          python main.py &
+          sleep 3
+        env:
+          PORT: 8000
+
+      - name: Run integration tests (29/29)
+        run: python test_cpl.py
+        env:
+          PYTHONIOENCODING: utf-8
+
+      - name: Health check
+        run: curl -sf http://localhost:8000/health | python -m json.tool
