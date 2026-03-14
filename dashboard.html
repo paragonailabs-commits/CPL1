@@ -421,6 +421,10 @@ let _prevStandingsKey     = '';
 let _slowCounter          = 0;   // standings/leaderboard refresh every 5 ticks
 let _seasonDetectCooldown = 0;   // avoid hammering /season/active with 404s
 
+// ── Cold-start / wake-up tracking ───────────────────────────────────────────
+let _consecutiveFails = 0;
+let _everConnected    = false;
+
 // ── Utility ─────────────────────────────────────────────────────────────────
 async function get(path) {
   const r = await fetch(API + path);
@@ -807,8 +811,16 @@ async function tick() {
     }
 
     setStatus(true, API);
+    _consecutiveFails = 0;
+    _everConnected = true;
   } catch (e) {
-    setStatus(false, 'server unreachable');
+    _consecutiveFails++;
+    if (!_everConnected && _consecutiveFails <= 30) {
+      // Cold-start: Render free tier takes ~30s to wake
+      setStatus(false, `server waking up… (${_consecutiveFails})`);
+    } else {
+      setStatus(false, 'server unreachable');
+    }
     drawPitch(null);
   } finally {
     tickRunning = false;

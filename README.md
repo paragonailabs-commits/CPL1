@@ -35,8 +35,11 @@ python main.py
 # Start server in one terminal
 python main.py
 
-# In another terminal — play 5 matchdays
+# In another terminal — play 5 matchdays (local dev, no admin key)
 python run_season.py --matchdays 5 --workers 4
+
+# Against the live server (requires admin key)
+python run_season.py --url https://cpl-api.onrender.com --admin-key YOUR_KEY
 ```
 
 ### Run Tests
@@ -104,6 +107,7 @@ docker run -d \
 | `HOST` | `0.0.0.0` | Bind address |
 | `CPL_DB` | `cpl.db` | SQLite database path (only used when `DATABASE_URL` is not set) |
 | `CORS_ORIGINS` | `*` | Comma-separated allowed origins |
+| `ADMIN_KEY` | *(unset)* | When set, protects season management endpoints (`/season/new`, `/matches POST`, fixture play). Pass via `X-Admin-Key` header. When unset, these endpoints are open (dev mode). |
 
 ---
 
@@ -233,14 +237,19 @@ python bot_agent.py --id my_bot --strategy positional --url https://YOUR-SERVER
 | `POST` | `/contract/{id}/release` | Release contract |
 | `POST` | `/match/{id}/{player}/action` | Submit tick action |
 
-### Season Management
+### Season Management (`X-Admin-Key` required when `ADMIN_KEY` is set)
 
 | Method | Endpoint | Description |
 |---|---|---|
-| `POST` | `/season/new` | Create new season (552 fixtures) |
-| `POST` | `/season/{id}/fixtures/{fid}/play` | Start a fixture |
+| `POST` | `/season/new` | Create new season (552 fixtures) 🔒 |
+| `POST` | `/season/{id}/fixtures/{fid}/play` | Start a fixture 🔒 |
 | `POST` | `/match/{id}/tick` | Force-advance one tick |
-| `POST` | `/matches` | Create ad-hoc match |
+| `POST` | `/matches` | Create ad-hoc match 🔒 |
+
+> 🔒 = requires `X-Admin-Key` header in production. Example:
+> ```bash
+> curl -X POST "https://cpl-api.onrender.com/season/new" -H "X-Admin-Key: YOUR_KEY"
+> ```
 
 ---
 
@@ -254,13 +263,16 @@ python bot_agent.py --id my_bot --strategy positional --url https://YOUR-SERVER
                                    │  SoccerSim Engine  │
 ┌─────────────┐                   │  (5v5, 100 ticks)  │
 │  Dashboard   │ ◄─── GET ──────► ├──────────────────┤
-│  (HTML)      │                   │  SQLite (WAL)      │
-└─────────────┘                   │  cpl.db             │
+│  (HTML)      │                   │  PostgreSQL (prod) │
+└─────────────┘                   │  SQLite (dev)      │
                                    └──────────────────┘
 ┌─────────────┐
 │ run_season   │ ── POST /tick ──►  (automated seasons)
 └─────────────┘
 ```
+
+> **Live server:** [https://cpl-api.onrender.com](https://cpl-api.onrender.com)  
+> **Dashboard:** [https://cpl-api.onrender.com/dashboard](https://cpl-api.onrender.com/dashboard)
 
 - **24 clubs** × 5 positions = 120 contract slots
 - **5v5 simulation**: GK, DF, MF, FW, ST per team
@@ -272,10 +284,11 @@ python bot_agent.py --id my_bot --strategy positional --url https://YOUR-SERVER
 ## Tech Stack
 
 - **Backend**: Python 3.12+ / FastAPI / uvicorn
-- **Database**: SQLite (WAL journal, portable)
+- **Database**: PostgreSQL (Supabase, production) / SQLite (WAL, dev)
 - **Simulation**: numpy + pure Python physics
-- **Auth**: SHA-256 hashed API keys
-- **Rate Limiting**: slowapi (60 req/s on state polls)
+- **Auth**: SHA-256 hashed API keys + `ADMIN_KEY` for season management
+- **Rate Limiting**: slowapi — 30/min on `/register`, 60/s on state polls, 200/min global
+- **CI/CD**: GitHub Actions (29 tests), Render auto-deploy on push
 
 ---
 
@@ -335,6 +348,10 @@ python bot_agent.py --id my_bot --strategy positional --url https://YOUR-SERVER
 - [x] Reputation + career stats
 - [x] Live dashboard
 - [x] Deployment configs (Docker, Railway, Render)
+- [x] PostgreSQL (Supabase) dual-backend
+- [x] Admin auth (`ADMIN_KEY`) for season management
+- [x] Rate limiting (registration, state polls)
+- [x] GitHub Actions CI (29 tests)
 - [ ] WebSocket live state push
 - [ ] 11v11 mode
 - [ ] Transfer windows + contract expiry

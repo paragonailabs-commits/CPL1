@@ -24,13 +24,23 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, List, Optional
 
 BASE = os.getenv("CPL_URL", "http://localhost:8000")
+ADMIN_KEY = os.getenv("ADMIN_KEY", "")
 
 
 # ---------------------------------------------------------------------------
 # API helpers
 # ---------------------------------------------------------------------------
 
-def api(method: str, path: str, retries: int = 3, **kwargs) -> dict | list:
+def _admin_headers() -> dict:
+    """Return admin auth header dict (empty if no key configured)."""
+    return {"X-Admin-Key": ADMIN_KEY} if ADMIN_KEY else {}
+
+
+def api(method: str, path: str, retries: int = 3, admin: bool = False, **kwargs) -> dict | list:
+    if admin:
+        hdrs = kwargs.pop("headers", {})
+        hdrs.update(_admin_headers())
+        kwargs["headers"] = hdrs
     for attempt in range(retries):
         try:
             r = getattr(requests, method)(BASE + path, timeout=30, **kwargs)
@@ -45,7 +55,7 @@ def api(method: str, path: str, retries: int = 3, **kwargs) -> dict | list:
 
 def get_or_create_season() -> int:
     try:
-        body = api("post", "/season/new")
+        body = api("post", "/season/new", admin=True)
         sid  = body["season_id"]
         print(f"  ✦ Season {sid} created — {body['fixture_count']} fixtures")
         return sid
@@ -74,7 +84,7 @@ def get_next_matchday(season_id: int) -> Optional[dict]:
 
 def play_fixture(season_id: int, fixture_id: int) -> int:
     """Create a match for a fixture, return match_id."""
-    body = api("post", f"/season/{season_id}/fixtures/{fixture_id}/play")
+    body = api("post", f"/season/{season_id}/fixtures/{fixture_id}/play", admin=True)
     return body["match_id"]
 
 
@@ -281,12 +291,16 @@ Examples:
                         help="Seconds between ticks per match (default 0 = fast)")
     parser.add_argument("--table-every", type=int, default=5, dest="table_every",
                         help="Print standings table every N matchdays (default 5)")
+    parser.add_argument("--admin-key", default=ADMIN_KEY,
+                        help="Admin key for protected endpoints (or set ADMIN_KEY env var)")
 
     args = parser.parse_args()
     BASE = args.url.rstrip("/")
+    ADMIN_KEY = args.admin_key
 
     print_header("CPL Season Runner")
     safe_print(f"  Server  : {BASE}")
+    safe_print(f"  Admin   : {'✔ key set' if ADMIN_KEY else '✗ no key (local-only mode)'}")
     safe_print(f"  Workers : {args.workers} parallel matches")
     safe_print(f"  Delay   : {args.delay}s per tick")
 
