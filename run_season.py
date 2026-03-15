@@ -43,10 +43,10 @@ def api(method: str, path: str, retries: int = 3, admin: bool = False, **kwargs)
         kwargs["headers"] = hdrs
     for attempt in range(retries):
         try:
-            r = getattr(requests, method)(BASE + path, timeout=30, **kwargs)
+            r = getattr(requests, method)(BASE + path, timeout=120, **kwargs)
             r.raise_for_status()
             return r.json()
-        except requests.exceptions.ConnectionError as e:
+        except (requests.exceptions.ConnectionError, requests.exceptions.ReadTimeout) as e:
             if attempt < retries - 1:
                 time.sleep(1 + attempt)
             else:
@@ -270,7 +270,7 @@ def run_season(
 # ---------------------------------------------------------------------------
 
 def main():
-    global BASE
+    global BASE, ADMIN_KEY
 
     parser = argparse.ArgumentParser(
         description="CPL Season Runner — plays an entire season matchday by matchday",
@@ -303,6 +303,23 @@ Examples:
     safe_print(f"  Admin   : {'✔ key set' if ADMIN_KEY else '✗ no key (local-only mode)'}")
     safe_print(f"  Workers : {args.workers} parallel matches")
     safe_print(f"  Delay   : {args.delay}s per tick")
+
+    # Wake up the server (Render free tier sleeps after 15 min idle)
+    safe_print(f"\n  ⏳ Pinging server…")
+    for i in range(60):
+        try:
+            r = requests.get(BASE + "/health", timeout=10)
+            if r.status_code == 200:
+                safe_print(f"  ✔ Server is awake")
+                break
+        except (requests.exceptions.ConnectionError, requests.exceptions.ReadTimeout):
+            pass
+        if i == 0:
+            safe_print(f"  … server waking up (Render free tier, ~30s)")
+        time.sleep(2)
+    else:
+        safe_print(f"  {RED}✗ Server did not respond after 120s — aborting{RESET}")
+        sys.exit(1)
 
     t0 = time.time()
 
