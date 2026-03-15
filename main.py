@@ -1675,6 +1675,38 @@ def get_standings(season_id: int, db=Depends(db_dep)):
     return [{"rank": i + 1, **dict(r)} for i, r in enumerate(rows)]
 
 
+# ---------------------------------------------------------------------------
+# Chat (ephemeral, in-memory)
+# ---------------------------------------------------------------------------
+
+from collections import deque
+
+_chat_messages: deque = deque(maxlen=100)
+_chat_lock = threading.Lock()
+
+
+@app.get("/chat")
+def get_chat(limit: int = 50):
+    """Return the last N chat messages."""
+    with _chat_lock:
+        msgs = list(_chat_messages)
+    return msgs[-limit:]
+
+
+@app.post("/chat")
+def post_chat(name: str, message: str):
+    """Post a spectator chat message (max 200 chars)."""
+    name    = name.strip()[:20]
+    message = message.strip()[:200]
+    if not name or not message:
+        raise HTTPException(400, "name and message required")
+    ts = datetime.now(timezone.utc).isoformat()
+    entry = {"name": name, "message": message, "ts": ts}
+    with _chat_lock:
+        _chat_messages.append(entry)
+    return entry
+
+
 @app.get("/leaderboard")
 def get_leaderboard(db=Depends(db_dep)):
     """Top 20 agents by reputation, with their key career stats."""
