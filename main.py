@@ -95,9 +95,17 @@ class _PGConn:
         self._raw.close()
 
 
+_sqlite_write_lock = threading.Lock()     # serialise all SQLite transactions
+
+
 @contextmanager
 def get_db():
-    """Yield a connection (SQLite or PostgreSQL) inside a transaction."""
+    """Yield a connection (SQLite or PostgreSQL) inside a transaction.
+
+    SQLite path acquires a process-wide lock so concurrent FastAPI threads
+    never race on the single-writer file lock — eliminates flaky 500s on
+    shared CI runners and single-core VMs.
+    """
     if USE_PG:
         raw = psycopg2.connect(DATABASE_URL)
         conn = _PGConn(raw)
@@ -110,28 +118,29 @@ def get_db():
         finally:
             raw.close()
     else:
-        raw = sqlite3.connect(
-            DATABASE,
-            isolation_level=None,
-            detect_types=sqlite3.PARSE_DECLTYPES,
-            check_same_thread=False,
-        )
-        raw.row_factory = sqlite3.Row
-        raw.execute("PRAGMA journal_mode=WAL;")
-        raw.execute("PRAGMA busy_timeout=5000;")
-        raw.execute("PRAGMA foreign_keys=ON;")
-        try:
-            raw.execute("BEGIN")
-            yield raw
-            raw.execute("COMMIT")
-        except Exception:
+        with _sqlite_write_lock:
+            raw = sqlite3.connect(
+                DATABASE,
+                isolation_level=None,
+                detect_types=sqlite3.PARSE_DECLTYPES,
+                check_same_thread=False,
+            )
+            raw.row_factory = sqlite3.Row
+            raw.execute("PRAGMA journal_mode=WAL;")
+            raw.execute("PRAGMA busy_timeout=5000;")
+            raw.execute("PRAGMA foreign_keys=ON;")
             try:
-                raw.execute("ROLLBACK")
+                raw.execute("BEGIN")
+                yield raw
+                raw.execute("COMMIT")
             except Exception:
-                pass
-            raise
-        finally:
-            raw.close()
+                try:
+                    raw.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+            finally:
+                raw.close()
 
 
 def db_dep():
