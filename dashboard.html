@@ -571,12 +571,18 @@ let _chatPollCounter    = 0;
 let _activeTab          = 'default';
 let _plbExpanded        = false;
 let _clbExpanded        = false;
+let _prevPitchKey       = '';
+let _prevChatKey        = '';
 
 // ── Utility ─────────────────────────────────────────────────────────────────
 async function get(path) {
-  const r = await fetch(API + path);
-  if (!r.ok) throw new Error(`${r.status} ${path}`);
-  return r.json();
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const r = await fetch(API + path, { signal: ctrl.signal });
+    if (!r.ok) throw new Error(`${r.status} ${path}`);
+    return r.json();
+  } finally { clearTimeout(t); }
 }
 
 function setStatus(online, label) {
@@ -655,6 +661,9 @@ function fieldToCanvas(x, y) {
 }
 
 function drawPitch(state) {
+  const key = state ? `${state.tick}:${state.ball[0]}:${state.ball[1]}:${state.possession}` : 'empty';
+  if (key === _prevPitchKey) return;
+  _prevPitchKey = key;
   const cw = canvas.width, ch = canvas.height;
   ctx.clearRect(0, 0, cw, ch);
 
@@ -1020,6 +1029,9 @@ async function pollChat() {
     const msgs = await get('/chat?limit=30');
     const wrap = document.getElementById('chat-messages');
     if (!msgs.length) return;
+    const key = msgs.map(m => m.ts).join('|');
+    if (key === _prevChatKey) return;
+    _prevChatKey = key;
     wrap.innerHTML = msgs.map(m =>
       `<div class="chat-msg"><span class="cm-name">${m.name}:</span><span class="cm-text">${m.message}</span></div>`
     ).join('');
@@ -1031,55 +1043,67 @@ async function pollChat() {
 async function tick() {
   if (tickRunning) return;
   tickRunning = true;
+  let connected = false;
   try {
-    // Season detection
+    // 1. Ping — lightweight connectivity check
+    await get('/');
+    connected = true;
+
+    // 2. Season detection (non-fatal)
     if (seasonId === null) {
       if (_seasonCooldown <= 0) {
-        await detectSeason();
+        try { await detectSeason(); } catch(e) {}
         if (seasonId === null) _seasonCooldown = 10;
       } else _seasonCooldown--;
     }
 
-    // Matches
-    const matches = await get('/matches');
-    knownMatches = matches;
+    // 3. Matches (non-fatal — may be empty early on)
+    let matches = knownMatches;
+    try {
+      matches = await get('/matches');
+      knownMatches = matches;
+    } catch(e) {}
     renderMatchList(matches);
 
-    // Active match
+    // 4. Active match state + events
     const matchInfo = matches.find(m => m.id === activeMatchId);
     let state = null;
-    let events = [];
+    let events = _lastMatchEvents;
 
     if (activeMatchId && matchInfo &&
         (matchInfo.status === 'in_progress' || matchInfo.status === 'completed')) {
       try {
         state = await get(`/match/${activeMatchId}/state`);
-        events = await get(`/match/${activeMatchId}/events`).catch(() => []);
-        _lastMatchEvents = events || [];
         if (_activeTab === 'default') drawPitch(state);
-        if (events?.length) pushEvents(events.slice(-30));
       } catch(e) {
         if (_activeTab === 'default') drawPitch(null);
       }
+      try {
+        events = await get(`/match/${activeMatchId}/events`);
+        _lastMatchEvents = events || [];
+        if (events?.length) pushEvents(events.slice(-30));
+      } catch(e) {}
     } else {
       if (_activeTab === 'default') drawPitch(null);
     }
 
     updateScoreBar(matchInfo, state, _lastMatchEvents);
 
-    // Tab content
+    // 5. Tab content
     if (_activeTab === 'lineup') renderLineup(state, matchInfo);
     if (_activeTab === 'stats') renderStats(state, matchInfo, _lastMatchEvents);
 
-    // Slow poll: leaderboard + standings every 5 ticks
+    // 6. Slow poll: leaderboard + standings every 5 ticks
     _slowCounter++;
     if (_slowCounter >= 5) {
       _slowCounter = 0;
-      await detectSeason();
+      try { await detectSeason(); } catch(e) {}
 
-      const board = await get('/leaderboard');
-      renderPlayerLB(board);
-      if (_activeTab === 'player-standings') renderTabPlayers(board);
+      try {
+        const board = await get('/leaderboard');
+        renderPlayerLB(board);
+        if (_activeTab === 'player-standings') renderTabPlayers(board);
+      } catch(e) {}
 
       if (seasonId) {
         try {
@@ -1102,18 +1126,19 @@ async function tick() {
       } catch(e) {}
     }
 
-    // Chat poll every 3 ticks
+    // 7. Chat poll every 3 ticks
     _chatPollCounter++;
-    if (_chatPollCounter >= 3) { _chatPollCounter = 0; await pollChat(); }
+    if (_chatPollCounter >= 3) { _chatPollCounter = 0; try { await pollChat(); } catch(e) {} }
 
     setStatus(true, API.replace(/^https?:\/\//, ''));
     _consecutiveFails = 0;
     _everConnected = true;
   } catch(e) {
+    // Only reaches here if the ping (GET /) itself failed
     _consecutiveFails++;
     if (!_everConnected && _consecutiveFails <= 30)
       setStatus(false, `server waking up… (${_consecutiveFails})`);
-    else
+    else if (!connected)
       setStatus(false, 'server unreachable');
     if (_activeTab === 'default') drawPitch(null);
   } finally {
