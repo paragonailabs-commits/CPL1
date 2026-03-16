@@ -989,17 +989,17 @@ def _apply_rep_and_stats(db, match_id: int, sim: SoccerSim, season_id: int = 1) 
                     clean_sheets, wins, draws, losses, motm, rep_earned)
                VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(agent_id) DO UPDATE SET
-                   matches_played = matches_played + 1,
-                   goals          = goals    + excluded.goals,
-                   assists        = assists  + excluded.assists,
-                   passes         = passes   + excluded.passes,
-                   tackles        = tackles  + excluded.tackles,
-                   clean_sheets   = clean_sheets + excluded.clean_sheets,
-                   wins           = wins     + excluded.wins,
-                   draws          = draws    + excluded.draws,
-                   losses         = losses   + excluded.losses,
-                   motm           = motm     + excluded.motm,
-                   rep_earned     = rep_earned + excluded.rep_earned""",
+                   matches_played = player_stats.matches_played + 1,
+                   goals          = player_stats.goals    + excluded.goals,
+                   assists        = player_stats.assists  + excluded.assists,
+                   passes         = player_stats.passes   + excluded.passes,
+                   tackles        = player_stats.tackles  + excluded.tackles,
+                   clean_sheets   = player_stats.clean_sheets + excluded.clean_sheets,
+                   wins           = player_stats.wins     + excluded.wins,
+                   draws          = player_stats.draws    + excluded.draws,
+                   losses         = player_stats.losses   + excluded.losses,
+                   motm           = player_stats.motm     + excluded.motm,
+                   rep_earned     = player_stats.rep_earned + excluded.rep_earned""",
             (agent_id, sd.get("goals",0), sd.get("assists",0), sd.get("passes",0),
              sd.get("tackles",0), sd.get("clean_sheets",0),
              sd.get("wins",0), sd.get("draws",0), sd.get("losses",0),
@@ -1045,13 +1045,13 @@ def _apply_rep_and_stats(db, match_id: int, sim: SoccerSim, season_id: int = 1) 
                                                    goals_for, goals_against, points)
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                        ON CONFLICT(club, season_id) DO UPDATE SET
-                           played        = played + 1,
-                           won           = won   + excluded.won,
-                           drawn         = drawn + excluded.drawn,
-                           lost          = lost  + excluded.lost,
-                           goals_for     = goals_for     + excluded.goals_for,
-                           goals_against = goals_against + excluded.goals_against,
-                           points        = points + excluded.points""",
+                           played        = club_standings.played + 1,
+                           won           = club_standings.won   + excluded.won,
+                           drawn         = club_standings.drawn + excluded.drawn,
+                           lost          = club_standings.lost  + excluded.lost,
+                           goals_for     = club_standings.goals_for     + excluded.goals_for,
+                           goals_against = club_standings.goals_against + excluded.goals_against,
+                           points        = club_standings.points + excluded.points""",
                     (club, active_season["id"], 1, w, d, l, gf, ga, pts),
                 )
 
@@ -1359,14 +1359,7 @@ def advance_match_tick(match_id: int, db=Depends(db_dep)):
     state = sim.get_state()
 
     if done:
-        try:
-            rep_report = _finalize_match(db, match_id, sim)
-        except Exception as exc:
-            import traceback, logging
-            logging.getLogger("uvicorn.error").error(
-                "FINALIZE CRASH match=%s: %s\n%s", match_id, exc, traceback.format_exc()
-            )
-            raise HTTPException(500, f"Finalize failed: {exc}")
+        rep_report = _finalize_match(db, match_id, sim)
         return {**state, "match_over": True, "rep_report": rep_report}
 
     db.execute(
@@ -1540,14 +1533,7 @@ def submit_action(
 
         state = sim.get_state()
         if done:
-            try:
-                rep_report = _finalize_match(db, match_id, sim)
-            except Exception as exc:
-                import traceback, logging
-                logging.getLogger("uvicorn.error").error(
-                    "FINALIZE CRASH match=%s: %s\n%s", match_id, exc, traceback.format_exc()
-                )
-                raise HTTPException(500, f"Finalize failed: {exc}")
+            rep_report = _finalize_match(db, match_id, sim)
             result["match_over"]  = True
             result["rep_report"]  = rep_report
         else:
