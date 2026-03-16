@@ -619,110 +619,54 @@ class MatchEvent:
 # ---------------------------------------------------------------------------
 
 class SoccerSim:
+    """
+    5v5 soccer simulation.  One tick = one game step (100 ticks per match).
+
+    Real-time flow for agents:
+      1. GET  /match/{id}/state             → read current state (no side effects)
+      2. POST /match/{id}/{player}/action   → submit action for this tick
+      3. When all real agents submit (or POST /match/{id}/tick forces it),
+         the tick advances and state updates.
+    """
+
+    TICK_TIMEOUT = 5.0  # seconds before auto-filling missing actions
+
     def __init__(self):
-        self.width = 120.0      # Slightly wider pitch for more room
-        self.height = 60.0      # Slightly taller
+        self.width, self.height = 120, 60        # wider pitch (was 100×50)
+        self.all_players = [f"h{i}" for i in range(5)] + [f"a{i}" for i in range(5)]
+        self.auto_players: set = set()   # slots with no real agent → auto-filled
+        self.lock = threading.Lock()
         self.reset()
 
-    def reset(self):
-        self.ball = [60.0, 30.0]  # Center
-        # Home team spawns left (attacks right → positive x)
-        self.home_players = {f"h{i}": [20 + i*8, 10 + (i%5)*10] for i in range(5)}
-        # Away team spawns right (attacks left → negative x)
-        self.away_players = {f"a{i}": [100 - i*8, 10 + (i%5)*10] for i in range(5)}
-        
-        self.scores = {"home": 0, "away": 0}
-        self.tick = 0
-        self.possession = "home"
-        self.actions = {}
-
     def clamp_position(self, pos):
-        """Strictly keep players inside pitch with buffer"""
-        x = max(10.0, min(self.width - 10.0, pos[0]))   # 10-unit buffer
-        y = max(10.0, min(self.height - 10.0, pos[1]))
+        """Keep entity inside pitch with a small buffer."""
+        x = max(2.0, min(self.width - 2.0, pos[0]))
+        y = max(2.0, min(self.height - 2.0, pos[1]))
         return [x, y]
-
-    def apply_actions(self):
-        for pid, action in self.actions.items():
-            if pid.startswith("h"):
-                team = self.home_players
-                attack_dir = 1.0   # Home attacks positive x (right)
-            else:
-                team = self.away_players
-                attack_dir = -1.0  # Away attacks negative x (left)
-
-            pos = team.get(pid, [60.0, 30.0])
-            dx, dy = action.move
-
-            # Bias movement toward opponent goal
-            dx += attack_dir * 0.4   # Stronger bias = more aggressive attack
-
-            new_pos = [pos[0] + dx * 5.0, pos[1] + dy * 5.0]   # Faster movement
-            team[pid] = self.clamp_position(new_pos)
-
-            # Shooting: only allowed in attacking half + near goal
-            if action.action == "shoot" and self.possession.startswith(pid[0]):
-                if (pid.startswith("h") and self.ball[0] > 70) or \
-                   (pid.startswith("a") and self.ball[0] < 50):
-                    dist_to_goal = abs(self.width - self.ball[0]) if pid.startswith("h") else abs(0 - self.ball[0])
-                    if dist_to_goal < 30 and random.random() > 0.55:  # Higher chance near goal
-                        if pid.startswith("h"):
-                            self.scores["home"] += 1
-                        else:
-                            self.scores["away"] += 1
-                        self.reset_ball()
-
-        # Ball follows possession average with slight randomness
-        poss_players = list(self.home_players.values()) if self.possession == "home" else list(self.away_players.values())
-        if poss_players:
-            avg_pos = np.mean(poss_players, axis=0)
-            ball_dir = np.array(avg_pos) - np.array(self.ball)
-            norm = np.linalg.norm(ball_dir)
-            if norm > 0:
-                ball_dir = ball_dir / norm * 2.8   # Faster ball movement
-                # Add small random drift for realism
-                ball_dir += np.random.normal(0, 0.3, 2)
-            self.ball = self.clamp_position([self.ball[0] + ball_dir[0], self.ball[1] + ball_dir[1]])
-
-        self.tick += 1
-        return self.tick >= 100   # End condition (adjustable)
-
-    def reset_ball(self):
-        self.ball = [60.0, 30.0]
-
-    def get_state(self):
-        return {
-            "ball": self.ball,
-            "home_players": self.home_players,
-            "away_players": self.away_players,
-            "scores": self.scores,
-            "tick": self.tick,
-            "possession": self.possession
-        }
 
     # ── Formations ────────────────────────────────────────────────────────
 
     @staticmethod
     def _formation(prefix: str) -> Dict[str, List[float]]:
-        """Starting positions: GK-DF-MF-FW-ST."""
+        """Starting positions: GK-DF-MF-FW-ST (120×60 pitch)."""
         if prefix == "h":
             return {
-                "h0": [5.0, 25.0],     # GK
-                "h1": [22.0, 15.0],    # DF
-                "h2": [45.0, 25.0],    # MF
-                "h3": [68.0, 35.0],    # FW
-                "h4": [82.0, 25.0],    # ST
+                "h0": [6.0, 30.0],      # GK
+                "h1": [26.0, 18.0],     # DF
+                "h2": [54.0, 30.0],     # MF
+                "h3": [82.0, 42.0],     # FW
+                "h4": [98.0, 30.0],     # ST
             }
         return {
-            "a0": [95.0, 25.0],    # GK
-            "a1": [78.0, 35.0],    # DF
-            "a2": [55.0, 25.0],    # MF
-            "a3": [32.0, 15.0],    # FW
-            "a4": [18.0, 25.0],    # ST
+            "a0": [114.0, 30.0],   # GK
+            "a1": [94.0, 42.0],    # DF
+            "a2": [66.0, 30.0],    # MF
+            "a3": [38.0, 18.0],    # FW
+            "a4": [22.0, 30.0],    # ST
         }
 
     def reset(self):
-        self.ball          = [50.0, 25.0]
+        self.ball          = [60.0, 30.0]
         self.home_players  = self._formation("h")
         self.away_players  = self._formation("a")
         self.scores        = {"home": 0, "away": 0}
@@ -787,16 +731,18 @@ class SoccerSim:
                 break  # only one goal per tick (kickoff resets everything)
 
             team_dict = self.home_players if pid.startswith("h") else self.away_players
-            pos       = team_dict.get(pid, [50.0, 25.0])
+            pos       = team_dict.get(pid, [60.0, 30.0])
             dx, dy    = action.move
             pid_team  = self._player_team(pid)
 
-            # Movement — clamped speed
-            speed = 3.0
-            team_dict[pid] = [
-                max(0, min(self.width,  pos[0] + dx * speed)),
-                max(0, min(self.height, pos[1] + dy * speed)),
-            ]
+            # Movement — clamped speed + directional bias
+            speed      = 3.0
+            attack_dir = 1.0 if pid.startswith("h") else -1.0
+            dx        += attack_dir * 0.4          # bias toward opponent goal
+            team_dict[pid] = self.clamp_position([
+                pos[0] + dx * speed,
+                pos[1] + dy * speed,
+            ])
 
             # Pass
             if action.action == "pass" and self.possession == pid_team:
@@ -826,9 +772,9 @@ class SoccerSim:
             if action.action == "shoot" and self.possession == pid_team:
                 player_pos = team_dict[pid]
                 if pid.startswith("h"):
-                    goal_x, goal_y = float(self.width), 25.0
+                    goal_x, goal_y = float(self.width), 30.0
                 else:
-                    goal_x, goal_y = 0.0, 25.0
+                    goal_x, goal_y = 0.0, 30.0
                 dist_to_goal = math.sqrt(
                     (goal_x - player_pos[0]) ** 2
                     + (goal_y - player_pos[1]) ** 2
@@ -875,7 +821,7 @@ class SoccerSim:
 
     def _reset_after_goal(self, scoring_team: str):
         """Full kickoff: ball to centre, players to formations, possession to conceding team."""
-        self.ball          = [50.0, 25.0]
+        self.ball          = [60.0, 30.0]
         self.home_players  = self._formation("h")
         self.away_players  = self._formation("a")
         self.possession    = "away" if scoring_team == "home" else "home"
