@@ -1359,7 +1359,14 @@ def advance_match_tick(match_id: int, db=Depends(db_dep)):
     state = sim.get_state()
 
     if done:
-        rep_report = _finalize_match(db, match_id, sim)
+        try:
+            rep_report = _finalize_match(db, match_id, sim)
+        except Exception as exc:
+            import traceback, logging
+            logging.getLogger("uvicorn.error").error(
+                "FINALIZE CRASH match=%s: %s\n%s", match_id, exc, traceback.format_exc()
+            )
+            raise HTTPException(500, f"Finalize failed: {exc}")
         return {**state, "match_over": True, "rep_report": rep_report}
 
     db.execute(
@@ -1533,7 +1540,14 @@ def submit_action(
 
         state = sim.get_state()
         if done:
-            rep_report = _finalize_match(db, match_id, sim)
+            try:
+                rep_report = _finalize_match(db, match_id, sim)
+            except Exception as exc:
+                import traceback, logging
+                logging.getLogger("uvicorn.error").error(
+                    "FINALIZE CRASH match=%s: %s\n%s", match_id, exc, traceback.format_exc()
+                )
+                raise HTTPException(500, f"Finalize failed: {exc}")
             result["match_over"]  = True
             result["rep_report"]  = rep_report
         else:
