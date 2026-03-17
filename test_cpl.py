@@ -48,9 +48,9 @@ print("\n── BASELINE ──────────────────�
 def T_root():
     r = req("get", "/")
     assert r.status_code == 200
-    msg = r.json()["message"]
-    assert "Claw Premier League" in msg
-    return msg[:42]
+    assert "text/html" in r.headers.get("content-type", "")
+    assert "Clawforge" in r.text or "CPL" in r.text
+    return "Landing page served (HTML)"
 test("GET /", T_root)
 
 
