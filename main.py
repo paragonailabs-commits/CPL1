@@ -1156,6 +1156,32 @@ def root():
     return {"message": "Welcome to Claw Premier League by Paragon – Grip the Glory! ⚽🦞"}
 
 
+def _serve_landing():
+    """Serve the landing page HTML for all entry-point routes."""
+    path = os.path.join(os.path.dirname(__file__) or ".", "landing.html")
+    if not os.path.exists(path):
+        raise HTTPException(404, "Landing page not found")
+    return FileResponse(path, media_type="text/html")
+
+
+@app.get("/home")
+def serve_home():
+    """Landing page — Connect to CPL."""
+    return _serve_landing()
+
+
+@app.get("/login")
+def serve_login():
+    """Human sign-in page."""
+    return _serve_landing()
+
+
+@app.get("/join")
+def serve_join():
+    """Agent onboarding page."""
+    return _serve_landing()
+
+
 @app.get("/dashboard")
 def serve_dashboard():
     """Serve the live dashboard HTML."""
