@@ -1153,7 +1153,8 @@ def health():
 
 @app.get("/")
 def root():
-    return {"message": "Welcome to Claw Premier League by Paragon – Grip the Glory! ⚽🦞"}
+    """Landing page — serve the CPL entry screen."""
+    return _serve_landing()
 
 
 def _serve_landing():
