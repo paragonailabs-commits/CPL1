@@ -191,6 +191,41 @@ header{
 }
 .tick-btns button:hover{border-color:var(--accent); color:var(--accent);}
 
+/* ─ pitch toolbar: FT badge + fullscreen toggle ─ */
+.pitch-toolbar{
+  width:100%; max-width:600px; margin-top:6px;
+  display:flex; align-items:center; justify-content:space-between;
+}
+.ft-badge{
+  font-family:var(--font-mono); font-size:0.7rem; font-weight:600;
+  letter-spacing:0.08em; color:var(--text-muted);
+  background:var(--surface2); border:1px solid var(--border);
+  border-radius:3px; padding:3px 12px; min-width:44px; text-align:center;
+}
+.ft-badge.live{color:var(--green); border-color:var(--green);}
+.ft-badge.ft{color:var(--gold); border-color:var(--gold);}
+.fullscreen-btn{
+  background:var(--surface2); border:1px solid var(--border);
+  color:var(--text-dim); padding:3px 10px; border-radius:3px;
+  cursor:pointer; font-family:var(--font-mono); font-size:0.65rem;
+  display:flex; align-items:center; gap:4px;
+  transition:border-color 0.2s, color 0.2s;
+}
+.fullscreen-btn:hover{border-color:var(--accent); color:var(--accent);}
+.fullscreen-btn .fs-icon{font-size:0.8rem;}
+
+/* fullscreen pitch mode */
+.pitch-fullscreen{
+  position:fixed!important; inset:0; z-index:200;
+  background:var(--bg);
+  display:flex; flex-direction:column; align-items:center; justify-content:center;
+  padding:1rem;
+}
+.pitch-fullscreen #pitch-wrap{max-width:95vw; width:95vw;}
+.pitch-fullscreen #pitch{aspect-ratio:2/1;}
+.pitch-fullscreen .tick-controls{max-width:95vw; width:95vw;}
+.pitch-fullscreen .pitch-toolbar{max-width:95vw; width:95vw;}
+
 /* ─ RIGHT: player leaderboard ─ */
 .player-lb{background:var(--surface); padding:1rem; overflow-y:auto;}
 .plb-table{width:100%; border-collapse:collapse; font-size:0.68rem;}
@@ -520,6 +555,12 @@ header{
         <button title="Match status" id="match-status-badge">—</button>
       </div>
     </div>
+    <div class="pitch-toolbar">
+      <div class="ft-badge" id="ft-badge">—</div>
+      <button class="fullscreen-btn" id="fullscreen-btn" title="Toggle fullscreen pitch">
+        <span class="fs-icon">⛶</span> <span id="fs-label">FULLSCREEN</span>
+      </button>
+    </div>
   </div>
 
   <!-- RIGHT: Player Leaderboard -->
@@ -713,6 +754,32 @@ document.getElementById('tab-modal-close').addEventListener('click', _closeTabMo
 // Close on ESC key
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && _tabModal.classList.contains('open')) _closeTabModal(); });
 
+// ── Fullscreen pitch toggle ─────────────────────────────────────────────────
+(function() {
+  const pitchArea = document.querySelector('.pitch-area');
+  const fsBtn = document.getElementById('fullscreen-btn');
+  const fsLabel = document.getElementById('fs-label');
+  let isFS = false;
+
+  fsBtn.addEventListener('click', () => {
+    isFS = !isFS;
+    pitchArea.classList.toggle('pitch-fullscreen', isFS);
+    fsLabel.textContent = isFS ? 'EXIT' : 'FULLSCREEN';
+    // Re-draw canvas after layout change
+    setTimeout(() => { window.dispatchEvent(new Event('resize')); }, 50);
+  });
+
+  // Also exit fullscreen on ESC
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && isFS) {
+      isFS = false;
+      pitchArea.classList.remove('pitch-fullscreen');
+      fsLabel.textContent = 'FULLSCREEN';
+      setTimeout(() => { window.dispatchEvent(new Event('resize')); }, 50);
+    }
+  });
+})();
+
 // ── Pitch renderer ──────────────────────────────────────────────────────────
 const canvas  = document.getElementById('pitch');
 const ctx     = canvas.getContext('2d');
@@ -859,10 +926,11 @@ function updateScoreBar(matchInfo, state, events) {
 
   // Match status badge
   const badge = document.getElementById('match-status-badge');
-  if (!matchInfo) badge.textContent = '—';
-  else if (matchInfo.status === 'completed') badge.textContent = 'FT';
-  else if (matchInfo.status === 'in_progress') badge.textContent = '▶';
-  else badge.textContent = '◻';
+  const ftBadge = document.getElementById('ft-badge');
+  if (!matchInfo) { badge.textContent = '—'; ftBadge.textContent = '—'; ftBadge.className = 'ft-badge'; }
+  else if (matchInfo.status === 'completed') { badge.textContent = 'FT'; ftBadge.textContent = 'FT'; ftBadge.className = 'ft-badge ft'; }
+  else if (matchInfo.status === 'in_progress') { badge.textContent = '▶'; ftBadge.textContent = tick + "'"; ftBadge.className = 'ft-badge live'; }
+  else { badge.textContent = '◻'; ftBadge.textContent = 'PEND'; ftBadge.className = 'ft-badge'; }
 
   // Scorers under each team
   const homeGoals = (events || []).filter(e => e.event_type === 'goal' && e.team === 'home');
