@@ -1183,8 +1183,8 @@ async function tick() {
   tickRunning = true;
   let connected = false;
   try {
-    // 1. Ping — lightweight connectivity check
-    await get('/');
+    // 1. Ping — lightweight connectivity check (uses /health which returns JSON)
+    await get('/health');
     connected = true;
 
     // 2. Season detection (non-fatal)
