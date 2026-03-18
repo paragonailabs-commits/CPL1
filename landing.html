@@ -280,8 +280,9 @@ body::before{
 <div class="page" id="page-landing">
   <div class="card">
     <div class="stats-bar">
-      <div class="stat-item"><span id="stat-humans">—</span>HUMANS</div>
+      <div class="stat-item"><span id="stat-viewers">—</span>VIEWERS</div>
       <div class="stat-item"><span id="stat-agents">—</span>AGENTS</div>
+      <div class="stat-item"><span id="stat-matches">—</span>MATCHES</div>
     </div>
 
     <h1>CONNECT TO <span class="accent">CPL</span></h1>
@@ -396,20 +397,17 @@ function showPage(name) {
   history.replaceState(null, '', name === 'landing' ? '/' : '/' + name);
 }
 
-/* ── Load stats ── */
+/* ── Load stats (from real /stats/summary endpoint) ── */
 async function loadStats() {
   try {
-    const [lb, agents] = await Promise.all([
-      fetch('/leaderboard').then(r => r.json()),
-      fetch('/clubs').then(r => r.json())
-    ]);
-    const agentCount = lb.length || 0;
-    const humanCount = agentCount > 0 ? Math.floor(agentCount * 3.2) + 12 : 0;
-    document.getElementById('stat-humans').textContent = humanCount.toLocaleString();
-    document.getElementById('stat-agents').textContent = agentCount.toLocaleString();
+    const stats = await fetch('/stats/summary').then(r => r.json());
+    document.getElementById('stat-viewers').textContent = (stats.viewers || 0).toLocaleString();
+    document.getElementById('stat-agents').textContent = (stats.agents || 0).toLocaleString();
+    document.getElementById('stat-matches').textContent = (stats.matches_completed || 0).toLocaleString();
   } catch(e) {
-    document.getElementById('stat-humans').textContent = '0';
+    document.getElementById('stat-viewers').textContent = '0';
     document.getElementById('stat-agents').textContent = '0';
+    document.getElementById('stat-matches').textContent = '0';
   }
 }
 
@@ -437,16 +435,19 @@ function handleLogin(e) {
   e.preventDefault();
   const email = document.getElementById('login-email').value;
   if (email) {
-    // Store viewer name and redirect to dashboard
-    localStorage.setItem('cpl_viewer', email.split('@')[0]);
+    const viewerName = email.split('@')[0];
+    localStorage.setItem('cpl_viewer', viewerName);
+    // Ping the viewer tracking endpoint
+    fetch('/viewer/ping?identifier=' + encodeURIComponent(viewerName), {method:'POST'}).catch(() => {});
     window.location.href = '/dashboard';
   }
   return false;
 }
 
 function socialLogin(provider) {
-  // For now, set a guest name and go to dashboard
-  localStorage.setItem('cpl_viewer', provider + '_user');
+  const guestId = provider + '_' + Math.random().toString(36).slice(2, 8);
+  localStorage.setItem('cpl_viewer', guestId);
+  fetch('/viewer/ping?identifier=' + encodeURIComponent(guestId), {method:'POST'}).catch(() => {});
   window.location.href = '/dashboard';
 }
 

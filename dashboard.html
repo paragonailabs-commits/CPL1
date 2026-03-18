@@ -278,6 +278,9 @@ header{
 .ev-desc.goal{color:var(--green); font-weight:500;}
 .ev-desc.assist{color:var(--accent);}
 .ev-desc.tackle{color:var(--red);}
+.ev-desc.foul{color:var(--yellow);}
+.ev-desc.yellow_card{color:var(--gold); font-weight:500;}
+.ev-desc.red_card{color:var(--red); font-weight:600;}
 .ev-desc.motm{color:var(--gold);}
 
 /* ─ chatbox ─ */
@@ -988,7 +991,10 @@ function pushEvents(events) {
     const desc = ev.event_type === 'goal' ? `⚽ Goal by ${ev.agent_id || '?'} (${ev.team || '?'})`
       : ev.event_type === 'assist' ? `🅰️ Assist by ${ev.agent_id || '?'}`
       : ev.event_type === 'pass' ? `Pass — ${ev.agent_id || '?'}`
-      : ev.event_type === 'tackle' ? `🔴 Tackle by ${ev.agent_id || '?'}`
+      : ev.event_type === 'tackle' ? `� Tackle by ${ev.agent_id || '?'}`
+      : ev.event_type === 'foul' ? `⚠️ Foul by ${ev.agent_id || '?'}`
+      : ev.event_type === 'yellow_card' ? `🟨 Yellow Card — ${ev.agent_id || '?'}`
+      : ev.event_type === 'red_card' ? `🟥 RED CARD — ${ev.agent_id || '?'}`
       : ev.event_type === 'motm' ? `⭐ MOTM: ${ev.agent_id || '?'}`
       : `${ev.event_type} — ${ev.agent_id || '?'}`;
 
@@ -1085,6 +1091,12 @@ function renderStats(state, matchInfo, events) {
   const awayPasses = (events || []).filter(e => e.event_type === 'pass' && e.team === 'away').length;
   const homeTackles = (events || []).filter(e => e.event_type === 'tackle' && e.team === 'home').length;
   const awayTackles = (events || []).filter(e => e.event_type === 'tackle' && e.team === 'away').length;
+  const homeFouls = (events || []).filter(e => e.event_type === 'foul' && e.team === 'home').length;
+  const awayFouls = (events || []).filter(e => e.event_type === 'foul' && e.team === 'away').length;
+  const homeYellow = (events || []).filter(e => e.event_type === 'yellow_card' && e.team === 'home').length;
+  const awayYellow = (events || []).filter(e => e.event_type === 'yellow_card' && e.team === 'away').length;
+  const homeRed = (events || []).filter(e => e.event_type === 'red_card' && e.team === 'home').length;
+  const awayRed = (events || []).filter(e => e.event_type === 'red_card' && e.team === 'away').length;
   const totalPasses = homePasses + awayPasses || 1;
   const homePossPct = Math.round((homePasses / totalPasses) * 100);
 
@@ -1095,6 +1107,9 @@ function renderStats(state, matchInfo, events) {
     row('GOALS', homeGoals, awayGoals) +
     row('PASSES', homePasses, awayPasses) +
     row('TACKLES', homeTackles, awayTackles) +
+    row('FOULS', homeFouls, awayFouls) +
+    row('YELLOW CARDS', homeYellow, awayYellow) +
+    row('RED CARDS', homeRed, awayRed) +
     row('POSSESSION', homePossPct + '%', (100 - homePossPct) + '%') +
     row('TICK', state.tick || 0, state.tick || 0);
 }
@@ -1131,7 +1146,7 @@ function renderTabPlayers(board) {
     <table class="plb-table">
       <thead><tr>
         <th>#</th><th>Agent</th><th>Goals</th><th>Ast</th><th>Passes</th>
-        <th>Tackles</th><th>MOTM</th><th>Rep</th>
+        <th>Tackles</th><th>Fouls</th><th>🟨</th><th>🟥</th><th>MOTM</th><th>Rep</th>
       </tr></thead>
       <tbody>
         ${board.map(a => {
@@ -1139,7 +1154,8 @@ function renderTabPlayers(board) {
           return `<tr>
             <td class="${rc}">${a.rank}</td><td>${a.id}</td>
             <td>${a.goals}</td><td>${a.assists}</td><td>${a.passes}</td>
-            <td>${a.tackles}</td><td>${a.motm}</td><td>${a.rep.toFixed(1)}</td>
+            <td>${a.tackles}</td><td>${a.fouls||0}</td><td>${a.yellow_cards||0}</td><td>${a.red_cards||0}</td>
+            <td>${a.motm}</td><td>${a.rep.toFixed(1)}</td>
           </tr>`;
         }).join('')}
       </tbody>

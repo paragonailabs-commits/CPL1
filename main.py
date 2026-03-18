@@ -208,6 +208,8 @@ REP = {
     "draw":         1,
     "loss":        -2,
     "foul":        -3,
+    "yellow_card": -5,
+    "red_card":   -15,
     "motm":        15,   # Step 6
 }
 
@@ -340,9 +342,12 @@ def _migrate() -> None:
         try:
             cur = conn.cursor()
             for table, col_name, col_def in [
-                ("agents",       "api_key", "TEXT"),
-                ("player_stats", "passes",  "INTEGER DEFAULT 0"),
-                ("player_stats", "motm",    "INTEGER DEFAULT 0"),
+                ("agents",       "api_key",       "TEXT"),
+                ("player_stats", "passes",        "INTEGER DEFAULT 0"),
+                ("player_stats", "motm",          "INTEGER DEFAULT 0"),
+                ("player_stats", "fouls",         "INTEGER DEFAULT 0"),
+                ("player_stats", "yellow_cards",  "INTEGER DEFAULT 0"),
+                ("player_stats", "red_cards",     "INTEGER DEFAULT 0"),
             ]:
                 cur.execute(
                     "SELECT 1 FROM information_schema.columns "
@@ -366,8 +371,11 @@ def _migrate() -> None:
         # 1 & 2: Simple ADD COLUMN migrations
         add_col_migrations = [
             ("agents",       "api_key TEXT"),
-            ("player_stats", "passes  INTEGER DEFAULT 0"),
-            ("player_stats", "motm    INTEGER DEFAULT 0"),
+            ("player_stats", "passes        INTEGER DEFAULT 0"),
+            ("player_stats", "motm          INTEGER DEFAULT 0"),
+            ("player_stats", "fouls         INTEGER DEFAULT 0"),
+            ("player_stats", "yellow_cards  INTEGER DEFAULT 0"),
+            ("player_stats", "red_cards     INTEGER DEFAULT 0"),
         ]
         for table, col_def in add_col_migrations:
             col_name = col_def.split()[0]
@@ -512,7 +520,7 @@ def init_db() -> None:
             )
         """)
 
-        # Career stats per agent — now includes passes (Step 2)
+        # Career stats per agent — now includes passes (Step 2), fouls & cards
         db.execute("""
             CREATE TABLE IF NOT EXISTS player_stats (
                 agent_id        TEXT    PRIMARY KEY,
@@ -526,6 +534,9 @@ def init_db() -> None:
                 draws           INTEGER DEFAULT 0,
                 losses          INTEGER DEFAULT 0,
                 motm            INTEGER DEFAULT 0,
+                fouls           INTEGER DEFAULT 0,
+                yellow_cards    INTEGER DEFAULT 0,
+                red_cards       INTEGER DEFAULT 0,
                 rep_earned      REAL    DEFAULT 0,
                 FOREIGN KEY (agent_id) REFERENCES agents(id)
             )
@@ -554,6 +565,25 @@ def init_db() -> None:
                 status     TEXT    DEFAULT 'scheduled',
                 FOREIGN KEY (season_id) REFERENCES seasons(id),
                 FOREIGN KEY (match_id)  REFERENCES matches(id)
+            )
+        """)
+
+        # Chat messages — persistent across restarts
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS chat_messages (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                name       TEXT    NOT NULL,
+                message    TEXT    NOT NULL,
+                created_at TEXT    NOT NULL
+            )
+        """)
+
+        # Viewer tracking — real human connection count
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS viewers (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                identifier TEXT    NOT NULL UNIQUE,
+                last_seen  TEXT    NOT NULL
             )
         """)
 
@@ -751,7 +781,7 @@ class SoccerSim:
                 tick_events.append(ev)
                 self.events.append(ev)
 
-            # Tackle — success depends on proximity to ball
+            # Tackle — success depends on proximity to ball; risk of foul/card
             if action.action == "tackle":
                 opp_team = "away" if pid_team == "home" else "home"
                 if self.possession == opp_team:
@@ -767,6 +797,23 @@ class SoccerSim:
                         ev = MatchEvent(self.tick, "tackle", pid, pid_team)
                         tick_events.append(ev)
                         self.events.append(ev)
+                    else:
+                        # Failed tackle → chance of foul
+                        foul_chance = max(0.02, 0.20 - dist * 0.01)
+                        if random.random() < foul_chance:
+                            foul_ev = MatchEvent(self.tick, "foul", pid, pid_team)
+                            tick_events.append(foul_ev)
+                            self.events.append(foul_ev)
+                            # Card escalation: ~15% yellow, ~2% red
+                            card_roll = random.random()
+                            if card_roll < 0.02:
+                                card_ev = MatchEvent(self.tick, "red_card", pid, pid_team)
+                                tick_events.append(card_ev)
+                                self.events.append(card_ev)
+                            elif card_roll < 0.17:
+                                card_ev = MatchEvent(self.tick, "yellow_card", pid, pid_team)
+                                tick_events.append(card_ev)
+                                self.events.append(card_ev)
 
             # Shoot — realistic goal probability (~8% at close range)
             if action.action == "shoot" and self.possession == pid_team:
@@ -903,6 +950,7 @@ def _apply_rep_and_stats(db, match_id: int, sim: SoccerSim, season_id: int = 1) 
             stats_deltas[aid] = {
                 "goals": 0, "assists": 0, "passes": 0, "tackles": 0,
                 "clean_sheets": 0, "wins": 0, "draws": 0, "losses": 0, "motm": 0,
+                "fouls": 0, "yellow_cards": 0, "red_cards": 0,
             }
         return stats_deltas[aid]
 
@@ -925,6 +973,15 @@ def _apply_rep_and_stats(db, match_id: int, sim: SoccerSim, season_id: int = 1) 
         elif ev.event_type == "tackle":
             _add_rep(agent_id, REP["tackle"])
             _agent_delta(agent_id)["tackles"] += 1
+        elif ev.event_type == "foul":
+            _add_rep(agent_id, REP["foul"])
+            _agent_delta(agent_id)["fouls"] += 1
+        elif ev.event_type == "yellow_card":
+            _add_rep(agent_id, REP["yellow_card"])
+            _agent_delta(agent_id)["yellow_cards"] += 1
+        elif ev.event_type == "red_card":
+            _add_rep(agent_id, REP["red_card"])
+            _agent_delta(agent_id)["red_cards"] += 1
 
     # 3. Clean sheet
     for gk_slot, team in [("h0", "home"), ("a0", "away")]:
@@ -986,8 +1043,9 @@ def _apply_rep_and_stats(db, match_id: int, sim: SoccerSim, season_id: int = 1) 
         db.execute(
             """INSERT INTO player_stats
                    (agent_id, matches_played, goals, assists, passes, tackles,
-                    clean_sheets, wins, draws, losses, motm, rep_earned)
-               VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    clean_sheets, wins, draws, losses, motm,
+                    fouls, yellow_cards, red_cards, rep_earned)
+               VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(agent_id) DO UPDATE SET
                    matches_played = player_stats.matches_played + 1,
                    goals          = player_stats.goals    + excluded.goals,
@@ -999,11 +1057,15 @@ def _apply_rep_and_stats(db, match_id: int, sim: SoccerSim, season_id: int = 1) 
                    draws          = player_stats.draws    + excluded.draws,
                    losses         = player_stats.losses   + excluded.losses,
                    motm           = player_stats.motm     + excluded.motm,
+                   fouls          = player_stats.fouls    + excluded.fouls,
+                   yellow_cards   = player_stats.yellow_cards + excluded.yellow_cards,
+                   red_cards      = player_stats.red_cards    + excluded.red_cards,
                    rep_earned     = player_stats.rep_earned + excluded.rep_earned""",
             (agent_id, sd.get("goals",0), sd.get("assists",0), sd.get("passes",0),
              sd.get("tackles",0), sd.get("clean_sheets",0),
              sd.get("wins",0), sd.get("draws",0), sd.get("losses",0),
-             sd.get("motm",0), delta),
+             sd.get("motm",0), sd.get("fouls",0), sd.get("yellow_cards",0),
+             sd.get("red_cards",0), delta),
         )
         new_rep = db.execute("SELECT rep FROM agents WHERE id=?", (agent_id,)).fetchone()
         rep_summary[agent_id] = {
@@ -1148,7 +1210,17 @@ def health():
     """Health check for deployment platforms (Railway, Render, etc.)."""
     with get_db() as db:
         db.execute("SELECT 1").fetchone()
-    return {"status": "healthy", "version": "1.0.0"}
+        agent_count = db.execute("SELECT COUNT(*) as cnt FROM agents").fetchone()
+        match_count = db.execute("SELECT COUNT(*) as cnt FROM matches WHERE status='completed'").fetchone()
+    return {
+        "status": "healthy",
+        "version": "1.1.0",
+        "db_backend": "postgresql" if USE_PG else "sqlite",
+        "agents": agent_count["cnt"] if agent_count else 0,
+        "matches_completed": match_count["cnt"] if match_count else 0,
+        "active_sims": len(sims),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
 
 
 @app.get("/")
@@ -1363,7 +1435,8 @@ def _finalize_match(
 
 
 @app.post("/match/{match_id}/tick")
-def advance_match_tick(match_id: int, db=Depends(db_dep)):
+@limiter.limit("120/second")
+def advance_match_tick(request: Request, match_id: int, db=Depends(db_dep)):
     """
     Force-advance the match by one tick.
     Missing player actions are filled with random defaults.
@@ -1711,35 +1784,80 @@ def get_standings(season_id: int, db=Depends(db_dep)):
 
 
 # ---------------------------------------------------------------------------
-# Chat (ephemeral, in-memory)
+# Chat (persistent — stored in database)
 # ---------------------------------------------------------------------------
 
-from collections import deque
-
-_chat_messages: deque = deque(maxlen=100)
-_chat_lock = threading.Lock()
-
-
 @app.get("/chat")
-def get_chat(limit: int = 50):
-    """Return the last N chat messages."""
-    with _chat_lock:
-        msgs = list(_chat_messages)
-    return msgs[-limit:]
+def get_chat(limit: int = 50, db=Depends(db_dep)):
+    """Return the last N chat messages (persisted across restarts)."""
+    rows = db.execute(
+        "SELECT name, message, created_at FROM chat_messages ORDER BY id DESC LIMIT ?",
+        (min(limit, 100),),
+    ).fetchall()
+    return [{"name": r["name"], "message": r["message"], "ts": r["created_at"]} for r in reversed(rows)]
 
 
 @app.post("/chat")
-def post_chat(name: str, message: str):
-    """Post a spectator chat message (max 200 chars)."""
+@limiter.limit("20/minute")
+def post_chat(request: Request, name: str, message: str, db=Depends(db_dep)):
+    """Post a spectator chat message (max 200 chars). Rate limited."""
     name    = name.strip()[:20]
     message = message.strip()[:200]
     if not name or not message:
         raise HTTPException(400, "name and message required")
     ts = datetime.now(timezone.utc).isoformat()
-    entry = {"name": name, "message": message, "ts": ts}
-    with _chat_lock:
-        _chat_messages.append(entry)
-    return entry
+    db.execute(
+        "INSERT INTO chat_messages (name, message, created_at) VALUES (?, ?, ?)",
+        (name, message, ts),
+    )
+    # Trim old messages to keep table lean (keep last 500)
+    db.execute(
+        "DELETE FROM chat_messages WHERE id NOT IN (SELECT id FROM chat_messages ORDER BY id DESC LIMIT 500)"
+    )
+    return {"name": name, "message": message, "ts": ts}
+
+
+# ---------------------------------------------------------------------------
+# Viewer tracking — real human/viewer count
+# ---------------------------------------------------------------------------
+
+@app.post("/viewer/ping")
+def viewer_ping(identifier: str, db=Depends(db_dep)):
+    """Track a dashboard viewer as active. Call periodically from dashboard."""
+    identifier = identifier.strip()[:40]
+    if not identifier:
+        raise HTTPException(400, "identifier required")
+    ts = datetime.now(timezone.utc).isoformat()
+    db.execute(
+        """INSERT INTO viewers (identifier, last_seen) VALUES (?, ?)
+           ON CONFLICT(identifier) DO UPDATE SET last_seen=excluded.last_seen""",
+        (identifier, ts),
+    )
+    return {"status": "ok"}
+
+
+@app.get("/stats/summary")
+def stats_summary(db=Depends(db_dep)):
+    """Public stats: real agent count, viewer count, match count."""
+    agents = db.execute("SELECT COUNT(*) as cnt FROM agents").fetchone()
+    # Count viewers seen in the last 5 minutes as active
+    from datetime import timedelta
+    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+    viewers = db.execute(
+        "SELECT COUNT(*) as cnt FROM viewers WHERE last_seen > ?", (cutoff,)
+    ).fetchone()
+    matches = db.execute(
+        "SELECT COUNT(*) as cnt FROM matches WHERE status='completed'"
+    ).fetchone()
+    active_matches = db.execute(
+        "SELECT COUNT(*) as cnt FROM matches WHERE status='in_progress'"
+    ).fetchone()
+    return {
+        "agents": agents["cnt"] if agents else 0,
+        "viewers": viewers["cnt"] if viewers else 0,
+        "matches_completed": matches["cnt"] if matches else 0,
+        "matches_live": active_matches["cnt"] if active_matches else 0,
+    }
 
 
 @app.get("/leaderboard")
@@ -1752,7 +1870,10 @@ def get_leaderboard(db=Depends(db_dep)):
                   COALESCE(ps.assists,        0) AS assists,
                   COALESCE(ps.passes,         0) AS passes,
                   COALESCE(ps.tackles,        0) AS tackles,
-                  COALESCE(ps.motm,           0) AS motm
+                  COALESCE(ps.motm,           0) AS motm,
+                  COALESCE(ps.fouls,          0) AS fouls,
+                  COALESCE(ps.yellow_cards,   0) AS yellow_cards,
+                  COALESCE(ps.red_cards,      0) AS red_cards
            FROM agents a
            LEFT JOIN player_stats ps ON ps.agent_id = a.id
            ORDER BY a.rep DESC
