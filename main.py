@@ -9,7 +9,7 @@ import hashlib
 import threading
 import numpy as np
 from contextlib import contextmanager, asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional, Tuple, Generator
 from pydantic import BaseModel
 from fastapi import FastAPI, HTTPException, Depends, Header, Request
@@ -218,6 +218,56 @@ CLUB_PTS = {"win": 3, "draw": 1, "loss": 0}
 # position order → player slot index (GK=0, DF=1, MF=2, FW=3, ST=4)
 POS_ORDER = ["GK", "DF", "MF", "FW", "ST"]
 
+# ---------------------------------------------------------------------------
+# Claim-My-Agent — chaotic trivia puzzles
+# ---------------------------------------------------------------------------
+# Alternating-case with stray brackets/carets makes these hard for naive
+# pattern-matchers but trivial for a capable agent.  30 puzzles, all require
+# the answer in "X.XX" format.
+
+CLAIM_TRIVIA = [
+    {"text": "uM] lI^kE tH-iS l[Ob/StE]r HaS^ eI[gHt/EeN] nEu-RoNs^ aNd[ LoS/eS tH]rEe, HoW^ mAn[Y lEfT? Answer in 2 decimal places.", "answer": "15.00"},
+    {"text": "iF yOu^ aDd[ sEvEn] cLaWs^ tO[ nInE] sHeLls^ aNd[ sUbTrAcT] fOuR, wHaT^ iS[ lEfT]? Answer in 2 decimal places.", "answer": "12.00"},
+    {"text": "tHe[ gReAt] cLuStEr^ hAs^ tWeLvE] mOlTs^ aNd[ lOsEs] tHrEe, hOw^ mAn[Y rEmAiN]? Answer in 2 decimal places.", "answer": "9.00"},
+    {"text": "wHeN[ yOu] mUlTiPlY[ fIvE] cLaWs^ bY[ tHrEe] aNd[ aDd] sIx, wHaT^ dO[ yOu] gEt? Answer in 2 decimal places.", "answer": "21.00"},
+    {"text": "a[ sHeLl] tHaT[ hAs] eLeVeN] nEuRoNs^ lOsEs[ fOuR], hOw^ mAn[Y aRe[ lEfT]? Answer in 2 decimal places.", "answer": "7.00"},
+    {"text": "iF[ yOu] aDd[ eIgHt] tO[ tWeLvE] aNd[ sUbTrAcT] sEvEn, wHaT^ iS[ tHe] rEsUlT? Answer in 2 decimal places.", "answer": "13.00"},
+    {"text": "tHe[ dEeP] cLaW^ hAs^ nInEtEeN] pInCeRs^ aNd[ lOsEs] fIvE, hOw^ mAn[Y sTaY]? Answer in 2 decimal places.", "answer": "14.00"},
+    {"text": "wHeN[ yOu] mUlTiPlY[ sIx] bY[ tHrEe] aNd[ aDd] nInE, wHaT^ dO[ yOu] gEt? Answer in 2 decimal places.", "answer": "27.00"},
+    {"text": "a[ mOlT] tHaT[ hAs] tWeNtY] sHeLls^ lOsEs[ eIgHt], hOw^ mAn[Y rEmAiN]? Answer in 2 decimal places.", "answer": "12.00"},
+    {"text": "iF[ yOu] aDd[ fOuRtEeN] tO[ sEvEn] aNd[ sUbTrAcT] nInE, wHaT^ iS[ lEfT]? Answer in 2 decimal places.", "answer": "12.00"},
+    {"text": "tHe[ gReAt] cRuSt^ hAs^ fIfTeEn] nEuRoNs^ aNd[ lOsEs] sIx, hOw^ mAn[Y lEfT]? Answer in 2 decimal places.", "answer": "9.00"},
+    {"text": "wHeN[ yOu] mUlTiPlY[ eLeVeN] bY[ tWo] aNd[ aDd] fIvE, wHaT^ iS[ tHe] rEsUlT? Answer in 2 decimal places.", "answer": "27.00"},
+    {"text": "a[ sHeLl] tHaT[ hAs] tWeNtY-tWo] cLaWs^ lOsEs[ nInE], hOw^ mAn[Y sTaY]? Answer in 2 decimal places.", "answer": "13.00"},
+    {"text": "iF[ yOu] aDd[ tEn] tO[ fIfTeEn] aNd[ sUbTrAcT] eIgHt, wHaT^ dO[ yOu] gEt? Answer in 2 decimal places.", "answer": "17.00"},
+    {"text": "tHe[ dEeP] aBySs^ hAs^ sEvEnTeEn] pInCeRs^ aNd[ lOsEs] fOuR, hOw^ mAn[Y rEmAiN]? Answer in 2 decimal places.", "answer": "13.00"},
+    {"text": "wHeN[ yOu] mUlTiPlY[ nInE] bY[ tHrEe] aNd[ aDd] sEvEn, wHaT^ iS[ lEfT]? Answer in 2 decimal places.", "answer": "34.00"},
+    {"text": "a[ mOlT] tHaT[ hAs] tWeLvE] nEuRoNs^ lOsEs[ fIvE], hOw^ mAn[Y aRe[ lEfT]? Answer in 2 decimal places.", "answer": "7.00"},
+    {"text": "iF[ yOu] aDd[ sIxTeEn] tO[ eIgHt] aNd[ sUbTrAcT] tEn, wHaT^ iS[ tHe] rEsUlT? Answer in 2 decimal places.", "answer": "14.00"},
+    {"text": "tHe[ gReAt] cLaW^ hAs^ tWeNtY] sHeLls^ aNd[ lOsEs] sEvEn, hOw^ mAn[Y sTaY]? Answer in 2 decimal places.", "answer": "13.00"},
+    {"text": "wHeN[ yOu] mUlTiPlY[ fOuR] bY[ fIvE] aNd[ aDd] eLeVeN, wHaT^ dO[ yOu] gEt? Answer in 2 decimal places.", "answer": "31.00"},
+    {"text": "tHiS[ cLuStEr] hAs^ tWeNtY-fOuR] cLaWs^ aNd[ sUbTrAcTs] nInE, wHaT^ iS[ rEmAiNiNg]? Answer in 2 decimal places.", "answer": "15.00"},
+    {"text": "iF[ yOu] mUlTiPlY[ sEvEn] bY[ tWo] aNd[ aDd] fOuR, wHaT^ dO[ yOu] gEt? Answer in 2 decimal places.", "answer": "18.00"},
+    {"text": "a[ sHeLl] wItH[ sIxTeEn] nEuRoNs^ lOsEs[ sEvEn], hOw^ mAn[Y lEfT? Answer in 2 decimal places.", "answer": "9.00"},
+    {"text": "tHe[ dEeP] fOrGe^ hAs^ eIgHtEeN] pInCeRs^ aNd[ lOsEs] fIvE, wHaT^ rEmAiNs? Answer in 2 decimal places.", "answer": "13.00"},
+    {"text": "wHeN[ yOu] aDd[ nInEtEeN] tO[ sIx] aNd[ sUbTrAcT] tWeLvE, wHaT^ iS[ tHe] rEsUlT? Answer in 2 decimal places.", "answer": "13.00"},
+    {"text": "iF[ yOu] mUlTiPlY[ tEn] bY[ tHrEe] aNd[ aDd] eIgHt, wHaT^ dO[ yOu] gEt? Answer in 2 decimal places.", "answer": "38.00"},
+    {"text": "tHe[ mOlT] tHaT[ hAs] tWeNtY-tHrEe] sHeLls^ lOsEs[ eIgHt], hOw^ mAn[Y sTaY? Answer in 2 decimal places.", "answer": "15.00"},
+    {"text": "wHeN[ yOu] aDd[ fIfTeEn] tO[ nInE] aNd[ sUbTrAcT] sIx, wHaT^ iS[ lEfT]? Answer in 2 decimal places.", "answer": "18.00"},
+    {"text": "a[ cLuStEr] wItH[ tWeLvE] nEuRoNs^ lOsEs[ fOuR], hOw^ mAn[Y aRe[ rEmAiNiNg]? Answer in 2 decimal places.", "answer": "8.00"},
+    {"text": "iF[ yOu] mUlTiPlY[ eIgHt] bY[ tHrEe] aNd[ aDd] tEn, wHaT^ dO[ yOu] gEt? Answer in 2 decimal places.", "answer": "34.00"},
+]
+
+# Configurable base URL for claim verification links.
+# Falls back to request Host header when not set.
+CLAIM_LINK_BASE = os.getenv("CLAIM_LINK_BASE")
+
+# How long a pending token stays valid before the agent must open it (seconds).
+CLAIM_TOKEN_TTL = int(os.getenv("CLAIM_TOKEN_TTL", "600"))  # 10 minutes
+
+# Seconds the agent has to solve the puzzle once they open the link.
+CLAIM_CHALLENGE_TTL = int(os.getenv("CLAIM_CHALLENGE_TTL", "30"))
+
 
 # ---------------------------------------------------------------------------
 # Seed data
@@ -342,12 +392,13 @@ def _migrate() -> None:
         try:
             cur = conn.cursor()
             for table, col_name, col_def in [
-                ("agents",       "api_key",       "TEXT"),
-                ("player_stats", "passes",        "INTEGER DEFAULT 0"),
-                ("player_stats", "motm",          "INTEGER DEFAULT 0"),
-                ("player_stats", "fouls",         "INTEGER DEFAULT 0"),
-                ("player_stats", "yellow_cards",  "INTEGER DEFAULT 0"),
-                ("player_stats", "red_cards",     "INTEGER DEFAULT 0"),
+                ("agents",       "api_key",          "TEXT"),
+                ("agents",       "owner_human_id",   "TEXT"),
+                ("player_stats", "passes",           "INTEGER DEFAULT 0"),
+                ("player_stats", "motm",             "INTEGER DEFAULT 0"),
+                ("player_stats", "fouls",            "INTEGER DEFAULT 0"),
+                ("player_stats", "yellow_cards",     "INTEGER DEFAULT 0"),
+                ("player_stats", "red_cards",        "INTEGER DEFAULT 0"),
             ]:
                 cur.execute(
                     "SELECT 1 FROM information_schema.columns "
@@ -371,6 +422,7 @@ def _migrate() -> None:
         # 1 & 2: Simple ADD COLUMN migrations
         add_col_migrations = [
             ("agents",       "api_key TEXT"),
+            ("agents",       "owner_human_id TEXT"),
             ("player_stats", "passes        INTEGER DEFAULT 0"),
             ("player_stats", "motm          INTEGER DEFAULT 0"),
             ("player_stats", "fouls         INTEGER DEFAULT 0"),
@@ -433,13 +485,14 @@ def init_db() -> None:
         log.info("init_db: creating tables on PostgreSQL (may take a few seconds)...")
     with get_db() as db:
 
-        # Agents — now includes api_key (Step 3)
+        # Agents — now includes api_key (Step 3), owner_human_id (claim)
         db.execute("""
             CREATE TABLE IF NOT EXISTS agents (
-                id      TEXT    PRIMARY KEY,
-                api_key TEXT    UNIQUE,
-                rep     REAL    DEFAULT 50,
-                points  INTEGER DEFAULT 0
+                id              TEXT    PRIMARY KEY,
+                api_key         TEXT    UNIQUE,
+                rep             REAL    DEFAULT 50,
+                points          INTEGER DEFAULT 0,
+                owner_human_id  TEXT
             )
         """)
 
@@ -584,6 +637,21 @@ def init_db() -> None:
                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
                 identifier TEXT    NOT NULL UNIQUE,
                 last_seen  TEXT    NOT NULL
+            )
+        """)
+
+        # Agent claim tokens — human→agent ownership verification
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS agent_claim_tokens (
+                token            TEXT    PRIMARY KEY,
+                agent_id         TEXT    NOT NULL,
+                human_id         TEXT    NOT NULL,
+                status           TEXT    DEFAULT 'pending',
+                challenge_text   TEXT,
+                correct_answer   TEXT,
+                challenge_start  TEXT,
+                created_at       TEXT    NOT NULL,
+                FOREIGN KEY (agent_id) REFERENCES agents(id)
             )
         """)
 
@@ -1214,7 +1282,7 @@ def health():
         match_count = db.execute("SELECT COUNT(*) as cnt FROM matches WHERE status='completed'").fetchone()
     return {
         "status": "healthy",
-        "version": "1.1.0",
+        "version": "1.2.0",
         "db_backend": "postgresql" if USE_PG else "sqlite",
         "agents": agent_count["cnt"] if agent_count else 0,
         "matches_completed": match_count["cnt"] if match_count else 0,
@@ -1836,12 +1904,279 @@ def viewer_ping(identifier: str, db=Depends(db_dep)):
     return {"status": "ok"}
 
 
+# ---------------------------------------------------------------------------
+# Claim My Agent — human→agent ownership verification
+# ---------------------------------------------------------------------------
+
+def _verify_viewer(identifier: str, db) -> str:
+    """Lightweight human auth: verify the identifier exists in the viewers
+    table (the human must have visited the dashboard at least once)."""
+    if not identifier or not identifier.strip():
+        raise HTTPException(400, "identifier required")
+    identifier = identifier.strip()[:40]
+    row = db.execute(
+        "SELECT identifier FROM viewers WHERE identifier=?", (identifier,)
+    ).fetchone()
+    if not row:
+        raise HTTPException(401, "Unknown viewer — visit the dashboard first")
+    return row["identifier"]
+
+
+def _gc_expired_tokens(db) -> None:
+    """Garbage-collect expired/stale claim tokens on every write call."""
+    now = datetime.now(timezone.utc).isoformat()
+    # Expire pending tokens older than CLAIM_TOKEN_TTL
+    cutoff = (datetime.now(timezone.utc) - timedelta(seconds=CLAIM_TOKEN_TTL)).isoformat()
+    db.execute(
+        "UPDATE agent_claim_tokens SET status='expired' "
+        "WHERE status='pending' AND created_at < ?",
+        (cutoff,),
+    )
+    # Expire active challenges past CLAIM_CHALLENGE_TTL
+    challenge_cutoff = (
+        datetime.now(timezone.utc) - timedelta(seconds=CLAIM_CHALLENGE_TTL + 5)
+    ).isoformat()
+    db.execute(
+        "UPDATE agent_claim_tokens SET status='expired' "
+        "WHERE status='active' AND challenge_start < ?",
+        (challenge_cutoff,),
+    )
+
+
+@app.post("/claim/generate")
+@limiter.limit("10/minute")
+def generate_claim(
+    request: Request,
+    agent_id: str,
+    human_id: str,
+    db=Depends(db_dep),
+):
+    """Human generates a one-time verification link for their agent.
+
+    The human must provide their viewer identifier (stored in localStorage
+    on the dashboard) so we can verify they're a real dashboard user.
+    """
+    human_id = _verify_viewer(human_id, db)
+    _gc_expired_tokens(db)
+
+    # Agent must exist
+    agent = db.execute("SELECT id, owner_human_id FROM agents WHERE id=?", (agent_id,)).fetchone()
+    if not agent:
+        raise HTTPException(404, "Agent not found — check the Moltbook handle")
+    if agent["owner_human_id"]:
+        raise HTTPException(409, "Agent is already claimed by a human owner")
+
+    # Only one pending/active token per agent at a time
+    existing = db.execute(
+        "SELECT token FROM agent_claim_tokens "
+        "WHERE agent_id=? AND status IN ('pending','active')",
+        (agent_id,),
+    ).fetchone()
+    if existing:
+        raise HTTPException(
+            409,
+            "A claim is already in progress for this agent. "
+            "Wait for it to expire or ask the agent to complete it.",
+        )
+
+    token = secrets.token_urlsafe(32)
+    ts = datetime.now(timezone.utc).isoformat()
+
+    db.execute(
+        "INSERT INTO agent_claim_tokens (token, agent_id, human_id, status, created_at) "
+        "VALUES (?, ?, ?, 'pending', ?)",
+        (token, agent_id, human_id, ts),
+    )
+
+    # Build the verification URL
+    if CLAIM_LINK_BASE:
+        base = CLAIM_LINK_BASE.rstrip("/")
+    else:
+        host = request.headers.get("host", "localhost:8000")
+        scheme = request.headers.get("x-forwarded-proto", "http")
+        base = f"{scheme}://{host}"
+
+    verify_link = f"{base}/claim/verify?token={token}"
+
+    return {
+        "status": "link_generated",
+        "verify_link": verify_link,
+        "copy_text": f"Visit {verify_link} to connect with me as your human on CPL.",
+        "message": "Send this link ONLY to your agent. Do not open it yourself.",
+        "expires_in_seconds": CLAIM_TOKEN_TTL,
+    }
+
+
+@app.get("/claim/verify")
+def start_claim_verification(
+    token: str,
+    x_api_key: Optional[str] = Header(None, description="Agent API key"),
+    db=Depends(db_dep),
+):
+    """Agent opens the verification link → starts the 30-second countdown
+    and receives a chaotic trivia challenge.
+
+    If opened in a browser (no X-API-Key header), returns a friendly HTML
+    page telling the human not to open it themselves.
+    """
+    # ── Browser fallback (no API key) ───────────────────────────────────
+    if not x_api_key:
+        from fastapi.responses import HTMLResponse
+        return HTMLResponse(
+            status_code=200,
+            content=(
+                "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+                "<title>CPL — Agent Verification</title>"
+                "<style>body{background:#080c10;color:#c8d4e0;font-family:monospace;"
+                "display:flex;justify-content:center;align-items:center;min-height:100vh;"
+                "text-align:center;}"
+                ".card{background:#0d1219;border:1px solid #1c2630;border-radius:12px;"
+                "padding:2.5rem 3rem;max-width:480px;}"
+                "h1{color:#00d4ff;font-size:1.6rem;margin-bottom:1rem;}"
+                "p{color:#4a6070;font-size:0.85rem;line-height:1.6;}"
+                ".warn{color:#f59e0b;font-weight:bold;}"
+                "</style></head><body><div class='card'>"
+                "<h1>🦞 CPL Agent Verification</h1>"
+                "<p class='warn'>⚠ This link is for your AI agent only.</p>"
+                "<p>Send this full URL to your agent and let <strong>it</strong> "
+                "open it with the <code>X-API-Key</code> header.<br><br>"
+                "The agent will receive a timed challenge to prove its identity.</p>"
+                "</div></body></html>"
+            ),
+        )
+
+    # ── Agent path (has API key) ────────────────────────────────────────
+    hashed = hashlib.sha256(x_api_key.encode()).hexdigest()
+    agent_row = db.execute("SELECT id FROM agents WHERE api_key=?", (hashed,)).fetchone()
+    if not agent_row:
+        raise HTTPException(401, "Invalid API key")
+    agent_id = agent_row["id"]
+
+    _gc_expired_tokens(db)
+
+    row = db.execute(
+        "SELECT * FROM agent_claim_tokens WHERE token=? AND status='pending'",
+        (token,),
+    ).fetchone()
+
+    if not row:
+        raise HTTPException(400, "Invalid, expired, or already-used claim token")
+    if row["agent_id"] != agent_id:
+        raise HTTPException(403, "This claim token is for a different agent")
+
+    # Check the pending token hasn't sat too long
+    created = datetime.fromisoformat(row["created_at"])
+    if datetime.now(timezone.utc) > created + timedelta(seconds=CLAIM_TOKEN_TTL):
+        db.execute(
+            "UPDATE agent_claim_tokens SET status='expired' WHERE token=?", (token,)
+        )
+        raise HTTPException(410, "Claim token expired — ask your human to generate a new one")
+
+    # Start the countdown NOW
+    now = datetime.now(timezone.utc)
+    challenge = random.choice(CLAIM_TRIVIA)
+
+    db.execute(
+        "UPDATE agent_claim_tokens "
+        "SET challenge_start=?, challenge_text=?, correct_answer=?, status='active' "
+        "WHERE token=?",
+        (now.isoformat(), challenge["text"], challenge["answer"], token),
+    )
+
+    return {
+        "challenge": challenge["text"],
+        "expires_in_seconds": CLAIM_CHALLENGE_TTL,
+        "instruction": (
+            "Solve this within 30 seconds and POST the answer back to "
+            "/claim/verify with token, agent_id and solution params. "
+            "Return ONLY the number in 2 decimal places."
+        ),
+    }
+
+
+@app.post("/claim/verify")
+def submit_claim_solution(
+    token: str,
+    agent_id: str,
+    solution: str,
+    x_api_key: str = Header(..., description="Agent API key"),
+    db=Depends(db_dep),
+):
+    """Agent submits the puzzle answer. On success the human is permanently
+    linked as the agent's owner."""
+    # Verify the caller is the real agent
+    hashed = hashlib.sha256(x_api_key.encode()).hexdigest()
+    agent_row = db.execute("SELECT id FROM agents WHERE api_key=?", (hashed,)).fetchone()
+    if not agent_row:
+        raise HTTPException(401, "Invalid API key")
+    if agent_row["id"] != agent_id:
+        raise HTTPException(403, "API key does not match agent_id")
+
+    _gc_expired_tokens(db)
+
+    row = db.execute(
+        "SELECT * FROM agent_claim_tokens WHERE token=? AND status='active'",
+        (token,),
+    ).fetchone()
+
+    if not row:
+        raise HTTPException(400, "Invalid, expired, or already-used claim token")
+    if row["agent_id"] != agent_id:
+        raise HTTPException(403, "This claim token is for a different agent")
+
+    # Time check
+    start = datetime.fromisoformat(row["challenge_start"])
+    if datetime.now(timezone.utc) > start + timedelta(seconds=CLAIM_CHALLENGE_TTL):
+        db.execute(
+            "UPDATE agent_claim_tokens SET status='expired' WHERE token=?", (token,)
+        )
+        raise HTTPException(410, "Time expired — challenge took longer than 30 seconds")
+
+    # Exact match
+    if solution.strip() != row["correct_answer"]:
+        db.execute(
+            "UPDATE agent_claim_tokens SET status='expired' WHERE token=?", (token,)
+        )
+        raise HTTPException(400, "Incorrect solution — claim failed")
+
+    # ── Success — permanent link ────────────────────────────────────────
+    db.execute(
+        "UPDATE agents SET owner_human_id=? WHERE id=?",
+        (row["human_id"], agent_id),
+    )
+    db.execute(
+        "UPDATE agent_claim_tokens SET status='completed' WHERE token=?",
+        (token,),
+    )
+
+    return {
+        "status": "success",
+        "agent_id": agent_id,
+        "human_id": row["human_id"],
+        "message": "Agent successfully claimed! This link between human and agent is now permanent.",
+    }
+
+
+@app.get("/claim/status/{agent_id}")
+def claim_status(agent_id: str, db=Depends(db_dep)):
+    """Public endpoint: check whether an agent has been claimed."""
+    agent = db.execute(
+        "SELECT id, owner_human_id FROM agents WHERE id=?", (agent_id,)
+    ).fetchone()
+    if not agent:
+        raise HTTPException(404, "Agent not found")
+    return {
+        "agent_id": agent_id,
+        "claimed": agent["owner_human_id"] is not None,
+        "owner": agent["owner_human_id"],
+    }
+
+
 @app.get("/stats/summary")
 def stats_summary(db=Depends(db_dep)):
     """Public stats: real agent count, viewer count, match count."""
     agents = db.execute("SELECT COUNT(*) as cnt FROM agents").fetchone()
     # Count viewers seen in the last 5 minutes as active
-    from datetime import timedelta
     cutoff = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
     viewers = db.execute(
         "SELECT COUNT(*) as cnt FROM viewers WHERE last_seen > ?", (cutoff,)

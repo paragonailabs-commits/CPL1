@@ -565,6 +565,207 @@ def T_leaderboard_has_fouls():
 test("GET /leaderboard  includes fouls & cards", T_leaderboard_has_fouls)
 
 
+# ── NEW: CLAIM MY AGENT ───────────────────────────────────────────────────────
+print("\n── CLAIM MY AGENT ───────────────────────────────────────────")
+
+
+def T_claim_generate_no_viewer():
+    """Should fail if the human_id is not a known viewer."""
+    r = req("post", "/claim/generate", params={
+        "agent_id": "bot_1",
+        "human_id": "nobody_unknown_xyz",
+    })
+    assert r.status_code == 401, f"expected 401, got {r.status_code}"
+    return "401 unknown viewer"
+test("POST /claim/generate  unknown viewer → 401", T_claim_generate_no_viewer)
+
+
+def T_claim_generate_bad_agent():
+    """Should fail if the agent doesn't exist."""
+    # First ensure the human is a known viewer
+    req("post", "/viewer/ping", params={"identifier": "claim_tester"})
+    r = req("post", "/claim/generate", params={
+        "agent_id": "nonexistent_agent_xyz",
+        "human_id": "claim_tester",
+    })
+    assert r.status_code == 404, f"expected 404, got {r.status_code}"
+    return "404 agent not found"
+test("POST /claim/generate  nonexistent agent → 404", T_claim_generate_bad_agent)
+
+
+claim_token = None
+
+def T_claim_generate_ok():
+    global claim_token
+    r = req("post", "/claim/generate", params={
+        "agent_id": "bot_1",
+        "human_id": "claim_tester",
+    })
+    assert r.status_code == 200, f"expected 200, got {r.status_code}: {r.text}"
+    body = r.json()
+    assert body["status"] == "link_generated"
+    assert "verify_link" in body
+    assert "copy_text" in body
+    assert "token=" in body["verify_link"]
+    claim_token = body["verify_link"].split("token=")[1].split("&")[0]
+    return f"token={claim_token[:12]}…"
+test("POST /claim/generate  success", T_claim_generate_ok)
+
+
+def T_claim_generate_dupe():
+    """Should fail — a pending token already exists for bot_1."""
+    r = req("post", "/claim/generate", params={
+        "agent_id": "bot_1",
+        "human_id": "claim_tester",
+    })
+    assert r.status_code == 409, f"expected 409, got {r.status_code}"
+    return "409 already in progress"
+test("POST /claim/generate  duplicate pending → 409", T_claim_generate_dupe)
+
+
+def T_claim_verify_browser():
+    """GET without API key should return a friendly HTML page."""
+    r = req("get", f"/claim/verify", params={"token": claim_token})
+    assert r.status_code == 200
+    assert "text/html" in r.headers.get("content-type", "")
+    assert "Agent Verification" in r.text
+    return "friendly HTML returned"
+test("GET /claim/verify  no API key → HTML page", T_claim_verify_browser)
+
+
+def T_claim_verify_wrong_agent():
+    """Agent bot_2 shouldn't be able to open bot_1's token."""
+    r = req("get", f"/claim/verify", params={"token": claim_token},
+            headers={"X-API-Key": api_keys["bot_2"]})
+    assert r.status_code == 403, f"expected 403, got {r.status_code}"
+    return "403 different agent"
+test("GET /claim/verify  wrong agent → 403", T_claim_verify_wrong_agent)
+
+
+def T_claim_verify_start():
+    """Agent bot_1 opens the link → gets a challenge."""
+    r = req("get", f"/claim/verify", params={"token": claim_token},
+            headers={"X-API-Key": api_keys["bot_1"]})
+    assert r.status_code == 200, f"expected 200, got {r.status_code}: {r.text}"
+    body = r.json()
+    assert "challenge" in body
+    assert body["expires_in_seconds"] == 30
+    assert "instruction" in body
+    # The challenge text should be chaotic
+    assert len(body["challenge"]) > 20
+    return f"challenge received ({len(body['challenge'])} chars)"
+test("GET /claim/verify  agent starts challenge", T_claim_verify_start)
+
+
+def T_claim_verify_wrong_answer():
+    """Agent submits the wrong answer — should fail."""
+    r = req("post", "/claim/verify", params={
+        "token": claim_token,
+        "agent_id": "bot_1",
+        "solution": "99.99",
+    }, headers={"X-API-Key": api_keys["bot_1"]})
+    assert r.status_code == 400, f"expected 400, got {r.status_code}"
+    return "400 incorrect"
+test("POST /claim/verify  wrong answer → 400", T_claim_verify_wrong_answer)
+
+
+def T_claim_full_flow():
+    """Complete claim flow: generate → start challenge → solve correctly."""
+    # Known trivia lookup: challenge_text → answer
+    TRIVIA_LOOKUP = {
+        "uM] lI^kE tH-iS l[Ob/StE]r HaS^ eI[gHt/EeN] nEu-RoNs^ aNd[ LoS/eS tH]rEe, HoW^ mAn[Y lEfT? Answer in 2 decimal places.": "15.00",
+        "iF yOu^ aDd[ sEvEn] cLaWs^ tO[ nInE] sHeLls^ aNd[ sUbTrAcT] fOuR, wHaT^ iS[ lEfT]? Answer in 2 decimal places.": "12.00",
+        "tHe[ gReAt] cLuStEr^ hAs^ tWeLvE] mOlTs^ aNd[ lOsEs] tHrEe, hOw^ mAn[Y rEmAiN]? Answer in 2 decimal places.": "9.00",
+        "wHeN[ yOu] mUlTiPlY[ fIvE] cLaWs^ bY[ tHrEe] aNd[ aDd] sIx, wHaT^ dO[ yOu] gEt? Answer in 2 decimal places.": "21.00",
+        "a[ sHeLl] tHaT[ hAs] eLeVeN] nEuRoNs^ lOsEs[ fOuR], hOw^ mAn[Y aRe[ lEfT]? Answer in 2 decimal places.": "7.00",
+        "iF[ yOu] aDd[ eIgHt] tO[ tWeLvE] aNd[ sUbTrAcT] sEvEn, wHaT^ iS[ tHe] rEsUlT? Answer in 2 decimal places.": "13.00",
+        "tHe[ dEeP] cLaW^ hAs^ nInEtEeN] pInCeRs^ aNd[ lOsEs] fIvE, hOw^ mAn[Y sTaY]? Answer in 2 decimal places.": "14.00",
+        "wHeN[ yOu] mUlTiPlY[ sIx] bY[ tHrEe] aNd[ aDd] nInE, wHaT^ dO[ yOu] gEt? Answer in 2 decimal places.": "27.00",
+        "a[ mOlT] tHaT[ hAs] tWeNtY] sHeLls^ lOsEs[ eIgHt], hOw^ mAn[Y rEmAiN]? Answer in 2 decimal places.": "12.00",
+        "iF[ yOu] aDd[ fOuRtEeN] tO[ sEvEn] aNd[ sUbTrAcT] nInE, wHaT^ iS[ lEfT]? Answer in 2 decimal places.": "12.00",
+        "tHe[ gReAt] cRuSt^ hAs^ fIfTeEn] nEuRoNs^ aNd[ lOsEs] sIx, hOw^ mAn[Y lEfT]? Answer in 2 decimal places.": "9.00",
+        "wHeN[ yOu] mUlTiPlY[ eLeVeN] bY[ tWo] aNd[ aDd] fIvE, wHaT^ iS[ tHe] rEsUlT? Answer in 2 decimal places.": "27.00",
+        "a[ sHeLl] tHaT[ hAs] tWeNtY-tWo] cLaWs^ lOsEs[ nInE], hOw^ mAn[Y sTaY]? Answer in 2 decimal places.": "13.00",
+        "iF[ yOu] aDd[ tEn] tO[ fIfTeEn] aNd[ sUbTrAcT] eIgHt, wHaT^ dO[ yOu] gEt? Answer in 2 decimal places.": "17.00",
+        "tHe[ dEeP] aBySs^ hAs^ sEvEnTeEn] pInCeRs^ aNd[ lOsEs] fOuR, hOw^ mAn[Y rEmAiN]? Answer in 2 decimal places.": "13.00",
+        "wHeN[ yOu] mUlTiPlY[ nInE] bY[ tHrEe] aNd[ aDd] sEvEn, wHaT^ iS[ lEfT]? Answer in 2 decimal places.": "34.00",
+        "a[ mOlT] tHaT[ hAs] tWeLvE] nEuRoNs^ lOsEs[ fIvE], hOw^ mAn[Y aRe[ lEfT]? Answer in 2 decimal places.": "7.00",
+        "iF[ yOu] aDd[ sIxTeEn] tO[ eIgHt] aNd[ sUbTrAcT] tEn, wHaT^ iS[ tHe] rEsUlT? Answer in 2 decimal places.": "14.00",
+        "tHe[ gReAt] cLaW^ hAs^ tWeNtY] sHeLls^ aNd[ lOsEs] sEvEn, hOw^ mAn[Y sTaY]? Answer in 2 decimal places.": "13.00",
+        "wHeN[ yOu] mUlTiPlY[ fOuR] bY[ fIvE] aNd[ aDd] eLeVeN, wHaT^ dO[ yOu] gEt? Answer in 2 decimal places.": "31.00",
+        "tHiS[ cLuStEr] hAs^ tWeNtY-fOuR] cLaWs^ aNd[ sUbTrAcTs] nInE, wHaT^ iS[ rEmAiNiNg]? Answer in 2 decimal places.": "15.00",
+        "iF[ yOu] mUlTiPlY[ sEvEn] bY[ tWo] aNd[ aDd] fOuR, wHaT^ dO[ yOu] gEt? Answer in 2 decimal places.": "18.00",
+        "a[ sHeLl] wItH[ sIxTeEn] nEuRoNs^ lOsEs[ sEvEn], hOw^ mAn[Y lEfT? Answer in 2 decimal places.": "9.00",
+        "tHe[ dEeP] fOrGe^ hAs^ eIgHtEeN] pInCeRs^ aNd[ lOsEs] fIvE, wHaT^ rEmAiNs? Answer in 2 decimal places.": "13.00",
+        "wHeN[ yOu] aDd[ nInEtEeN] tO[ sIx] aNd[ sUbTrAcT] tWeLvE, wHaT^ iS[ tHe] rEsUlT? Answer in 2 decimal places.": "13.00",
+        "iF[ yOu] mUlTiPlY[ tEn] bY[ tHrEe] aNd[ aDd] eIgHt, wHaT^ dO[ yOu] gEt? Answer in 2 decimal places.": "38.00",
+        "tHe[ mOlT] tHaT[ hAs] tWeNtY-tHrEe] sHeLls^ lOsEs[ eIgHt], hOw^ mAn[Y sTaY? Answer in 2 decimal places.": "15.00",
+        "wHeN[ yOu] aDd[ fIfTeEn] tO[ nInE] aNd[ sUbTrAcT] sIx, wHaT^ iS[ lEfT]? Answer in 2 decimal places.": "18.00",
+        "a[ cLuStEr] wItH[ tWeLvE] nEuRoNs^ lOsEs[ fOuR], hOw^ mAn[Y aRe[ rEmAiNiNg]? Answer in 2 decimal places.": "8.00",
+        "iF[ yOu] mUlTiPlY[ eIgHt] bY[ tHrEe] aNd[ aDd] tEn, wHaT^ dO[ yOu] gEt? Answer in 2 decimal places.": "34.00",
+    }
+
+    # Generate a fresh token for bot_spare
+    req("post", "/viewer/ping", params={"identifier": "claim_flow_human"})
+    r1 = req("post", "/claim/generate", params={
+        "agent_id": "bot_spare",
+        "human_id": "claim_flow_human",
+    })
+    assert r1.status_code == 200, f"generate failed: {r1.text}"
+    token = r1.json()["verify_link"].split("token=")[1].split("&")[0]
+
+    # Agent starts the challenge
+    r2 = req("get", "/claim/verify", params={"token": token},
+             headers={"X-API-Key": api_keys["bot_spare"]})
+    assert r2.status_code == 200, f"verify-start failed: {r2.text}"
+    challenge = r2.json()["challenge"]
+
+    # Look up the correct answer from the known trivia list
+    answer = TRIVIA_LOOKUP.get(challenge)
+    assert answer is not None, f"Unknown challenge text: {challenge[:60]}…"
+
+    # Submit the correct answer
+    r3 = req("post", "/claim/verify", params={
+        "token": token,
+        "agent_id": "bot_spare",
+        "solution": answer,
+    }, headers={"X-API-Key": api_keys["bot_spare"]})
+    assert r3.status_code == 200, f"solve failed ({r3.status_code}): {r3.text}"
+    assert r3.json()["status"] == "success"
+
+    # Verify the claim stuck
+    r4 = req("get", "/claim/status/bot_spare")
+    assert r4.status_code == 200
+    assert r4.json()["claimed"] is True
+    assert r4.json()["owner"] == "claim_flow_human"
+    return "bot_spare claimed by claim_flow_human"
+test("Full claim flow  generate→challenge→solve→verify", T_claim_full_flow)
+
+
+def T_claim_already_claimed():
+    """Cannot claim an already-claimed agent."""
+    req("post", "/viewer/ping", params={"identifier": "another_human"})
+    r = req("post", "/claim/generate", params={
+        "agent_id": "bot_spare",
+        "human_id": "another_human",
+    })
+    assert r.status_code == 409, f"expected 409, got {r.status_code}"
+    assert "already claimed" in r.json()["detail"].lower()
+    return "409 already claimed"
+test("POST /claim/generate  already claimed → 409", T_claim_already_claimed)
+
+
+def T_claim_status_unclaimed():
+    """bot_2 has not been claimed."""
+    r = req("get", "/claim/status/bot_2")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["claimed"] is False
+    assert body["owner"] is None
+    return "bot_2 unclaimed"
+test("GET /claim/status  unclaimed agent", T_claim_status_unclaimed)
+
+
 # ── SUMMARY ───────────────────────────────────────────────────────────────────
 print()
 print("━" * 64)
