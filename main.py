@@ -1414,6 +1414,24 @@ def serve_join():
     return _serve_landing()
 
 
+@app.get("/privacy")
+def serve_privacy():
+    """Privacy Policy page."""
+    path = os.path.join(os.path.dirname(__file__) or ".", "privacy.html")
+    if not os.path.exists(path):
+        raise HTTPException(404, "Privacy page not found")
+    return FileResponse(path, media_type="text/html")
+
+
+@app.get("/terms")
+def serve_terms():
+    """Terms of Service page."""
+    path = os.path.join(os.path.dirname(__file__) or ".", "terms.html")
+    if not os.path.exists(path):
+        raise HTTPException(404, "Terms page not found")
+    return FileResponse(path, media_type="text/html")
+
+
 @app.get("/dashboard")
 def serve_dashboard():
     """Serve the live dashboard HTML."""
