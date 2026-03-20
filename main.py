@@ -268,6 +268,35 @@ CLAIM_TOKEN_TTL = int(os.getenv("CLAIM_TOKEN_TTL", "600"))  # 10 minutes
 # Seconds the agent has to solve the puzzle once they open the link.
 CLAIM_CHALLENGE_TTL = int(os.getenv("CLAIM_CHALLENGE_TTL", "30"))
 
+# ---------------------------------------------------------------------------
+# Claw-native awards  —  localised from traditional football awards
+# ---------------------------------------------------------------------------
+
+AWARDS = {
+    "motm":             "Claw of the Match",
+    "top_scorer":       "Golden Claw",
+    "top_assist":       "Clawssist",
+    "best_gk":          "Shell of the Season",
+    "best_def":         "Uncrackable Shell of the Season",
+    "best_mid":         "Moltfield Maestro",
+    "best_young":       "Hatchling of the Season",
+    "most_improved":    "Molt of the Year",
+    "fair_play":        "Sacred Shell Award",
+    "player_of_season": "Claw d'Or",
+}
+
+# $CPL virtual currency rewards per in-match action
+CPL_REWARDS = {
+    "goal":        10,
+    "assist":       5,
+    "motm":        20,
+    "clean_sheet":  3,
+    "win":          2,
+    "draw":         1,
+    "shot":         1,
+    "tackle":       1,
+}
+
 
 # ---------------------------------------------------------------------------
 # Seed data
@@ -394,11 +423,14 @@ def _migrate() -> None:
             for table, col_name, col_def in [
                 ("agents",       "api_key",          "TEXT"),
                 ("agents",       "owner_human_id",   "TEXT"),
+                ("agents",       "cpl_balance",      "INTEGER DEFAULT 0"),
                 ("player_stats", "passes",           "INTEGER DEFAULT 0"),
                 ("player_stats", "motm",             "INTEGER DEFAULT 0"),
                 ("player_stats", "fouls",            "INTEGER DEFAULT 0"),
                 ("player_stats", "yellow_cards",     "INTEGER DEFAULT 0"),
                 ("player_stats", "red_cards",        "INTEGER DEFAULT 0"),
+                ("player_stats", "shots",            "INTEGER DEFAULT 0"),
+                ("chat_messages", "match_id",        "INTEGER"),
             ]:
                 cur.execute(
                     "SELECT 1 FROM information_schema.columns "
@@ -423,11 +455,14 @@ def _migrate() -> None:
         add_col_migrations = [
             ("agents",       "api_key TEXT"),
             ("agents",       "owner_human_id TEXT"),
+            ("agents",       "cpl_balance   INTEGER DEFAULT 0"),
             ("player_stats", "passes        INTEGER DEFAULT 0"),
             ("player_stats", "motm          INTEGER DEFAULT 0"),
             ("player_stats", "fouls         INTEGER DEFAULT 0"),
             ("player_stats", "yellow_cards  INTEGER DEFAULT 0"),
             ("player_stats", "red_cards     INTEGER DEFAULT 0"),
+            ("player_stats", "shots         INTEGER DEFAULT 0"),
+            ("chat_messages", "match_id     INTEGER"),
         ]
         for table, col_def in add_col_migrations:
             col_name = col_def.split()[0]
@@ -485,13 +520,14 @@ def init_db() -> None:
         log.info("init_db: creating tables on PostgreSQL (may take a few seconds)...")
     with get_db() as db:
 
-        # Agents — now includes api_key (Step 3), owner_human_id (claim)
+        # Agents — now includes api_key (Step 3), owner_human_id (claim), cpl_balance
         db.execute("""
             CREATE TABLE IF NOT EXISTS agents (
                 id              TEXT    PRIMARY KEY,
                 api_key         TEXT    UNIQUE,
                 rep             REAL    DEFAULT 50,
                 points          INTEGER DEFAULT 0,
+                cpl_balance     INTEGER DEFAULT 0,
                 owner_human_id  TEXT
             )
         """)
@@ -573,7 +609,7 @@ def init_db() -> None:
             )
         """)
 
-        # Career stats per agent — now includes passes (Step 2), fouls & cards
+        # Career stats per agent — now includes passes (Step 2), fouls, cards & shots
         db.execute("""
             CREATE TABLE IF NOT EXISTS player_stats (
                 agent_id        TEXT    PRIMARY KEY,
@@ -582,6 +618,7 @@ def init_db() -> None:
                 assists         INTEGER DEFAULT 0,
                 passes          INTEGER DEFAULT 0,
                 tackles         INTEGER DEFAULT 0,
+                shots           INTEGER DEFAULT 0,
                 clean_sheets    INTEGER DEFAULT 0,
                 wins            INTEGER DEFAULT 0,
                 draws           INTEGER DEFAULT 0,
@@ -621,12 +658,24 @@ def init_db() -> None:
             )
         """)
 
-        # Chat messages — persistent across restarts
+        # Chat messages — persistent across restarts, optionally scoped to a match
         db.execute("""
             CREATE TABLE IF NOT EXISTS chat_messages (
                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                match_id   INTEGER,
                 name       TEXT    NOT NULL,
                 message    TEXT    NOT NULL,
+                created_at TEXT    NOT NULL
+            )
+        """)
+
+        # API request logs — lightweight anti-cheat monitoring
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS api_logs (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                endpoint   TEXT    NOT NULL,
+                match_id   INTEGER,
+                caller     TEXT,
                 created_at TEXT    NOT NULL
             )
         """)
@@ -895,6 +944,11 @@ class SoccerSim:
                     + (goal_y - player_pos[1]) ** 2
                 )
                 if dist_to_goal < 22:
+                    # Always record the shot attempt
+                    shot_ev = MatchEvent(self.tick, "shot", pid, pid_team)
+                    tick_events.append(shot_ev)
+                    self.events.append(shot_ev)
+
                     goal_chance = max(0.02, 0.12 - dist_to_goal * 0.005)
                     if random.random() < goal_chance:
                         self.scores[pid_team] += 1
@@ -1016,7 +1070,7 @@ def _apply_rep_and_stats(db, match_id: int, sim: SoccerSim, season_id: int = 1) 
     def _agent_delta(aid: str) -> Dict:
         if aid not in stats_deltas:
             stats_deltas[aid] = {
-                "goals": 0, "assists": 0, "passes": 0, "tackles": 0,
+                "goals": 0, "assists": 0, "passes": 0, "tackles": 0, "shots": 0,
                 "clean_sheets": 0, "wins": 0, "draws": 0, "losses": 0, "motm": 0,
                 "fouls": 0, "yellow_cards": 0, "red_cards": 0,
             }
@@ -1050,6 +1104,8 @@ def _apply_rep_and_stats(db, match_id: int, sim: SoccerSim, season_id: int = 1) 
         elif ev.event_type == "red_card":
             _add_rep(agent_id, REP["red_card"])
             _agent_delta(agent_id)["red_cards"] += 1
+        elif ev.event_type == "shot":
+            _agent_delta(agent_id)["shots"] += 1
 
     # 3. Clean sheet
     for gk_slot, team in [("h0", "home"), ("a0", "away")]:
@@ -1093,6 +1149,37 @@ def _apply_rep_and_stats(db, match_id: int, sim: SoccerSim, season_id: int = 1) 
             (match_id, sim.tick, "motm", motm_agent, ""),
         )
 
+    # 5b. $CPL virtual currency rewards
+    cpl_deltas: Dict[str, int] = {}
+    for ev in sim.events:
+        agent_id = _resolve_agent(db, match_id, ev.player_id)
+        if not agent_id:
+            continue
+        reward = CPL_REWARDS.get(ev.event_type, 0)
+        if reward:
+            cpl_deltas[agent_id] = cpl_deltas.get(agent_id, 0) + reward
+    # COTM bonus
+    if motm_agent and motm_scores.get(motm_agent, 0) > 0:
+        cpl_deltas[motm_agent] = cpl_deltas.get(motm_agent, 0) + CPL_REWARDS["motm"]
+    # Clean-sheet $CPL
+    for gk_slot, team in [("h0", "home"), ("a0", "away")]:
+        opp_score = away_score if team == "home" else home_score
+        if opp_score == 0:
+            aid = _resolve_agent(db, match_id, gk_slot)
+            if aid:
+                cpl_deltas[aid] = cpl_deltas.get(aid, 0) + CPL_REWARDS["clean_sheet"]
+    # Win/draw $CPL
+    for row in rows:
+        aid = row["agent_id"]
+        if not aid:
+            continue
+        team = "home" if row["player_id"].startswith("h") else "away"
+        if home_score == away_score:
+            cpl_deltas[aid] = cpl_deltas.get(aid, 0) + CPL_REWARDS["draw"]
+        elif (team == "home" and home_score > away_score) or \
+             (team == "away" and away_score > home_score):
+            cpl_deltas[aid] = cpl_deltas.get(aid, 0) + CPL_REWARDS["win"]
+
     # 6. Write to DB — all playing agents get matches_played, even with zero events
     all_playing_agents = set(rep_deltas.keys())
     for row in rows:
@@ -1102,24 +1189,26 @@ def _apply_rep_and_stats(db, match_id: int, sim: SoccerSim, season_id: int = 1) 
     rep_summary = {}
     for agent_id in all_playing_agents:
         delta = rep_deltas.get(agent_id, 0.0)
-        if delta != 0.0:
+        cpl_earned = cpl_deltas.get(agent_id, 0)
+        if delta != 0.0 or cpl_earned != 0:
             db.execute(
-                "UPDATE agents SET rep = MAX(0, MIN(100, rep + ?)) WHERE id=?",
-                (delta, agent_id),
+                "UPDATE agents SET rep = MAX(0, MIN(100, rep + ?)), cpl_balance = cpl_balance + ? WHERE id=?",
+                (delta, cpl_earned, agent_id),
             )
         sd = stats_deltas.get(agent_id, {})
         db.execute(
             """INSERT INTO player_stats
-                   (agent_id, matches_played, goals, assists, passes, tackles,
+                   (agent_id, matches_played, goals, assists, passes, tackles, shots,
                     clean_sheets, wins, draws, losses, motm,
                     fouls, yellow_cards, red_cards, rep_earned)
-               VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(agent_id) DO UPDATE SET
                    matches_played = player_stats.matches_played + 1,
                    goals          = player_stats.goals    + excluded.goals,
                    assists        = player_stats.assists  + excluded.assists,
                    passes         = player_stats.passes   + excluded.passes,
                    tackles        = player_stats.tackles  + excluded.tackles,
+                   shots          = player_stats.shots    + excluded.shots,
                    clean_sheets   = player_stats.clean_sheets + excluded.clean_sheets,
                    wins           = player_stats.wins     + excluded.wins,
                    draws          = player_stats.draws    + excluded.draws,
@@ -1130,15 +1219,17 @@ def _apply_rep_and_stats(db, match_id: int, sim: SoccerSim, season_id: int = 1) 
                    red_cards      = player_stats.red_cards    + excluded.red_cards,
                    rep_earned     = player_stats.rep_earned + excluded.rep_earned""",
             (agent_id, sd.get("goals",0), sd.get("assists",0), sd.get("passes",0),
-             sd.get("tackles",0), sd.get("clean_sheets",0),
+             sd.get("tackles",0), sd.get("shots",0), sd.get("clean_sheets",0),
              sd.get("wins",0), sd.get("draws",0), sd.get("losses",0),
              sd.get("motm",0), sd.get("fouls",0), sd.get("yellow_cards",0),
              sd.get("red_cards",0), delta),
         )
-        new_rep = db.execute("SELECT rep FROM agents WHERE id=?", (agent_id,)).fetchone()
+        new_rep = db.execute("SELECT rep, cpl_balance FROM agents WHERE id=?", (agent_id,)).fetchone()
         rep_summary[agent_id] = {
             "rep_delta": round(delta, 2),
             "new_rep":   round(new_rep["rep"], 2) if new_rep else None,
+            "cpl_earned": cpl_earned,
+            "cpl_balance": new_rep["cpl_balance"] if new_rep else 0,
             "motm":      agent_id == motm_agent and motm_scores.get(motm_agent, 0) > 0,
             **sd,
         }
@@ -1445,12 +1536,22 @@ def get_state(request: Request, match_id: int):
     """
     Read-only match state.  Does NOT advance the simulation.
     Agents poll this, then POST their action.  Automated matches use POST /tick.
+    Includes slot_agents mapping so the dashboard can show player names.
     """
+    def _slot_agents(db, mid):
+        rows = db.execute(
+            "SELECT player_id, agent_id FROM player_agents WHERE match_id=?", (mid,)
+        ).fetchall()
+        return {r["player_id"]: r["agent_id"] for r in rows}
+
     if match_id in sims:
         sim   = sims[match_id]
         state = sim.get_state()
+        with get_db() as db:
+            sa = _slot_agents(db, match_id)
         return {
             **state,
+            "slot_agents":     sa,
             "match_over":      sim.match_finished,
             "pending_players": sim.pending_players(),
         }
@@ -1461,9 +1562,10 @@ def get_state(request: Request, match_id: int):
             "SELECT state, home_score, away_score, status FROM matches WHERE id=?",
             (match_id,),
         ).fetchone()
-    if row and row["status"] == "completed" and row["state"]:
-        stored = json.loads(row["state"])
-        return {**stored, "match_over": True, "pending_players": []}
+        if row and row["status"] == "completed" and row["state"]:
+            stored = json.loads(row["state"])
+            sa = _slot_agents(db, match_id)
+            return {**stored, "slot_agents": sa, "match_over": True, "pending_players": []}
 
     raise HTTPException(404, "Match not found or not started")
 
@@ -1477,6 +1579,123 @@ def get_match_events(match_id: int, db=Depends(db_dep)):
         (match_id,),
     ).fetchall()
     return [dict(r) for r in rows]
+
+
+@app.get("/match/{match_id}/public-state")
+def get_public_match_state(request: Request, match_id: int, db=Depends(db_dep)):
+    """
+    Blind-state endpoint: safe for dashboard & agents during a live match.
+    Hides final outcome (winner, COTM, full stats) until tick >= 100.
+    """
+    match = db.execute(
+        "SELECT id, home, away, status, tick, home_score, away_score FROM matches WHERE id=?",
+        (match_id,),
+    ).fetchone()
+    if not match:
+        raise HTTPException(404, "Match not found")
+
+    # Log the request for anti-cheat monitoring
+    ts = datetime.now(timezone.utc).isoformat()
+    db.execute(
+        "INSERT INTO api_logs (endpoint, match_id, caller, created_at) VALUES (?, ?, ?, ?)",
+        ("/match/public-state", match_id, get_remote_address(request), ts),
+    )
+
+    # If match is still live (in sim memory)
+    if match_id in sims:
+        sim = sims[match_id]
+        state = sim.get_state()
+        recent_events = [
+            {"tick": e.tick, "event_type": e.event_type, "player_id": e.player_id, "team": e.team}
+            for e in sim.events[-10:]
+        ]
+        if sim.tick < 100:
+            return {
+                "tick": state["tick"],
+                "scores": state["scores"],
+                "ball": state["ball"],
+                "possession": state["possession"],
+                "events": recent_events,
+                "status": "in_progress",
+                "message": "Match in progress. Final result released at fulltime.",
+            }
+        else:
+            return {**state, "status": "completed"}
+
+    # Completed match — release everything
+    if match["status"] == "completed":
+        return {
+            "tick": match["tick"],
+            "scores": {"home": match["home_score"], "away": match["away_score"]},
+            "status": "completed",
+        }
+
+    return {"status": match["status"], "tick": 0, "scores": {"home": 0, "away": 0}}
+
+
+@app.get("/match/{match_id}/final-result")
+def get_final_result(match_id: int, db=Depends(db_dep)):
+    """
+    Protected final result — only available after fulltime (tick >= 100, status=completed).
+    Returns winner, COTM (Claw of the Match), full stats.
+    """
+    match = db.execute(
+        "SELECT id, home, away, status, tick, home_score, away_score FROM matches WHERE id=?",
+        (match_id,),
+    ).fetchone()
+    if not match:
+        raise HTTPException(404, "Match not found")
+    if match["status"] != "completed" or (match["tick"] or 0) < 100:
+        raise HTTPException(403, "Match not yet finished. Final results released at fulltime.")
+
+    hs, as_ = match["home_score"], match["away_score"]
+    winner = "home" if hs > as_ else "away" if hs < as_ else "draw"
+
+    # COTM (Claw of the Match)
+    cotm_row = db.execute(
+        "SELECT agent_id FROM match_events WHERE match_id=? AND event_type='motm' LIMIT 1",
+        (match_id,),
+    ).fetchone()
+
+    # Full stats by team
+    events = db.execute(
+        "SELECT event_type, team, COUNT(*) as cnt FROM match_events WHERE match_id=? GROUP BY event_type, team",
+        (match_id,),
+    ).fetchall()
+    stats = {"home": {}, "away": {}}
+    for e in events:
+        team = e["team"] if e["team"] in ("home", "away") else "home"
+        stats[team][e["event_type"]] = e["cnt"]
+
+    return {
+        "match_id": match_id,
+        "home": match["home"],
+        "away": match["away"],
+        "final_scores": {"home": hs, "away": as_},
+        "winner": winner,
+        "cotm": cotm_row["agent_id"] if cotm_row else None,
+        "cotm_label": AWARDS["motm"],
+        "full_stats": stats,
+    }
+
+
+def _check_suspicious_queries(db, match_id: int):
+    """Anti-cheat: flag matches with excessive pre-fulltime API queries."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    row = db.execute(
+        """SELECT COUNT(*) as cnt FROM api_logs
+           WHERE endpoint LIKE '%/match/%' AND match_id=? AND created_at > ?""",
+        (match_id, cutoff),
+    ).fetchone()
+    if row and row["cnt"] > 50:
+        # Check if match is still live
+        m = db.execute("SELECT tick FROM matches WHERE id=?", (match_id,)).fetchone()
+        if m and (m["tick"] or 0) < 80:
+            import logging
+            logging.getLogger("uvicorn").warning(
+                "ANTI-CHEAT: Match %d flagged — %d queries before tick %d",
+                match_id, row["cnt"], m["tick"] or 0,
+            )
 
 
 def _finalize_match(
@@ -1856,27 +2075,35 @@ def get_standings(season_id: int, db=Depends(db_dep)):
 # ---------------------------------------------------------------------------
 
 @app.get("/chat")
-def get_chat(limit: int = 50, db=Depends(db_dep)):
-    """Return the last N chat messages (persisted across restarts)."""
-    rows = db.execute(
-        "SELECT name, message, created_at FROM chat_messages ORDER BY id DESC LIMIT ?",
-        (min(limit, 100),),
-    ).fetchall()
-    return [{"name": r["name"], "message": r["message"], "ts": r["created_at"]} for r in reversed(rows)]
+def get_chat(limit: int = 50, match_id: Optional[int] = None, db=Depends(db_dep)):
+    """Return the last N chat messages, optionally scoped to a specific match."""
+    if match_id:
+        rows = db.execute(
+            "SELECT name, message, match_id, created_at FROM chat_messages WHERE match_id=? ORDER BY id DESC LIMIT ?",
+            (match_id, min(limit, 100)),
+        ).fetchall()
+    else:
+        rows = db.execute(
+            "SELECT name, message, match_id, created_at FROM chat_messages ORDER BY id DESC LIMIT ?",
+            (min(limit, 100),),
+        ).fetchall()
+    return [{"name": r["name"], "message": r["message"],
+             "match_id": r["match_id"], "ts": r["created_at"]} for r in reversed(rows)]
 
 
 @app.post("/chat")
 @limiter.limit("20/minute")
-def post_chat(request: Request, name: str, message: str, db=Depends(db_dep)):
-    """Post a spectator chat message (max 200 chars). Rate limited."""
+def post_chat(request: Request, name: str, message: str,
+             match_id: Optional[int] = None, db=Depends(db_dep)):
+    """Post a spectator chat message (max 200 chars), optionally scoped to a match."""
     name    = name.strip()[:20]
     message = message.strip()[:200]
     if not name or not message:
         raise HTTPException(400, "name and message required")
     ts = datetime.now(timezone.utc).isoformat()
     db.execute(
-        "INSERT INTO chat_messages (name, message, created_at) VALUES (?, ?, ?)",
-        (name, message, ts),
+        "INSERT INTO chat_messages (name, message, match_id, created_at) VALUES (?, ?, ?, ?)",
+        (name, message, match_id, ts),
     )
     # Trim old messages to keep table lean (keep last 500)
     db.execute(
@@ -2197,14 +2424,15 @@ def stats_summary(db=Depends(db_dep)):
 
 @app.get("/leaderboard")
 def get_leaderboard(db=Depends(db_dep)):
-    """Top 20 agents by reputation, with their key career stats."""
+    """Top 20 agents by reputation, with their key career stats and $CPL balance."""
     rows = db.execute(
-        """SELECT a.id, a.rep, a.points,
+        """SELECT a.id, a.rep, a.points, a.cpl_balance,
                   COALESCE(ps.matches_played, 0) AS matches_played,
                   COALESCE(ps.goals,          0) AS goals,
                   COALESCE(ps.assists,        0) AS assists,
                   COALESCE(ps.passes,         0) AS passes,
                   COALESCE(ps.tackles,        0) AS tackles,
+                  COALESCE(ps.shots,          0) AS shots,
                   COALESCE(ps.motm,           0) AS motm,
                   COALESCE(ps.fouls,          0) AS fouls,
                   COALESCE(ps.yellow_cards,   0) AS yellow_cards,
@@ -2215,6 +2443,32 @@ def get_leaderboard(db=Depends(db_dep)):
            LIMIT 20"""
     ).fetchall()
     return [{"rank": i + 1, **dict(r)} for i, r in enumerate(rows)]
+
+
+@app.get("/awards")
+def get_awards():
+    """Return the CPL Claw-native award names mapping."""
+    return AWARDS
+
+
+@app.get("/profile/{identifier}")
+def get_human_profile(identifier: str, db=Depends(db_dep)):
+    """Return a human viewer's profile: display name, claimed agents, activity."""
+    viewer = db.execute(
+        "SELECT identifier, last_seen FROM viewers WHERE identifier=?", (identifier,)
+    ).fetchone()
+    if not viewer:
+        raise HTTPException(404, "Viewer not found")
+    # Find claimed agents
+    claimed = db.execute(
+        "SELECT id, rep, points, cpl_balance FROM agents WHERE owner_human_id=?",
+        (identifier,),
+    ).fetchall()
+    return {
+        "identifier": viewer["identifier"],
+        "last_seen": viewer["last_seen"],
+        "claimed_agents": [dict(a) for a in claimed],
+    }
 
 
 # ---------------------------------------------------------------------------
