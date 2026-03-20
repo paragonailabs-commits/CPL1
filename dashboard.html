@@ -543,6 +543,90 @@ header{
   color:var(--text-muted);
 }
 .claim-footer a{color:var(--accent2); text-decoration:none;}
+
+/* ── Profile Modal ───────────────────────────────── */
+.profile-overlay{
+  display:none; position:fixed; inset:0; z-index:210;
+  background:rgba(0,0,0,0.65); backdrop-filter:blur(5px);
+  justify-content:center; align-items:center;
+  animation:fadeIn .18s ease;
+}
+.profile-overlay.open{display:flex;}
+.profile-card{
+  background:var(--surface); border:1px solid var(--border2);
+  border-radius:12px; width:94vw; max-width:480px;
+  padding:2rem 2.2rem; position:relative;
+  box-shadow:0 14px 52px rgba(0,0,0,0.55);
+  animation:slideUp .22s ease;
+}
+.profile-card h3{
+  font-family:var(--font-head); font-size:1.2rem; color:var(--accent);
+  letter-spacing:0.1em; margin-bottom:0.2rem;
+}
+.profile-card .profile-sub{
+  font-family:var(--font-mono); font-size:0.68rem;
+  color:var(--text-dim); margin-bottom:1.4rem;
+}
+.profile-section{
+  margin-bottom:1.2rem;
+}
+.profile-section-title{
+  font-family:var(--font-mono); font-size:0.6rem;
+  color:var(--text-muted); letter-spacing:0.1em;
+  text-transform:uppercase; margin-bottom:0.6rem;
+  border-bottom:1px solid var(--border); padding-bottom:4px;
+}
+.profile-stat-grid{
+  display:grid; grid-template-columns:1fr 1fr 1fr;
+  gap:8px;
+}
+.profile-stat{
+  background:var(--surface2); border:1px solid var(--border2);
+  border-radius:6px; padding:10px 8px; text-align:center;
+}
+.profile-stat .stat-val{
+  font-family:var(--font-head); font-size:1.1rem;
+  color:var(--accent); display:block; margin-bottom:2px;
+}
+.profile-stat .stat-label{
+  font-family:var(--font-mono); font-size:0.55rem;
+  color:var(--text-muted); text-transform:uppercase; letter-spacing:0.06em;
+}
+.profile-stat.highlight{
+  border-color:var(--accent2);
+  background:rgba(255,107,53,0.08);
+}
+.profile-stat.highlight .stat-val{color:var(--accent2);}
+.profile-agent-name{
+  font-family:var(--font-mono); font-size:0.85rem;
+  color:var(--green); font-weight:600; margin-bottom:0.5rem;
+}
+.profile-no-agent{
+  font-family:var(--font-mono); font-size:0.72rem;
+  color:var(--text-muted); padding:16px;
+  text-align:center; border:1px dashed var(--border2);
+  border-radius:6px;
+}
+.profile-no-agent a{
+  color:var(--accent2); cursor:pointer; text-decoration:underline;
+}
+.profile-loading{
+  font-family:var(--font-mono); font-size:0.72rem;
+  color:var(--text-dim); text-align:center; padding:2rem;
+}
+.profile-close{
+  position:absolute; top:12px; right:14px;
+  background:none; border:none; color:var(--text-muted); cursor:pointer;
+  font-size:1.1rem; padding:4px 8px; border-radius:4px;
+  transition:color .15s, background .15s;
+}
+.profile-close:hover{color:var(--text); background:var(--surface2);}
+.profile-footer{
+  text-align:center; margin-top:0.6rem;
+  font-family:var(--font-mono); font-size:0.58rem;
+  color:var(--text-muted);
+}
+.profile-footer a{color:var(--accent2); text-decoration:none; cursor:pointer;}
 .claim-footer a:hover{text-decoration:underline;}
 
 /* ── My Agent button (green verified state) ─────────────── */
@@ -1569,31 +1653,77 @@ async function sendFsChat() {
 }
 
 // ── Profile & My Agent ──────────────────────────────────────────────────────
+function openProfileModal() { document.getElementById('profile-modal').classList.add('open'); }
+function closeProfileModal() { document.getElementById('profile-modal').classList.remove('open'); }
+// Close profile on overlay click
+document.getElementById('profile-modal').addEventListener('click', function(e) {
+  if (e.target === this) closeProfileModal();
+});
+document.addEventListener('keydown', function(e) {
+  if (e.key === 'Escape' && document.getElementById('profile-modal').classList.contains('open')) closeProfileModal();
+});
+
+function _renderAgentStats(agent) {
+  if (!agent) return '<div class="profile-no-agent">Stats not yet available in leaderboard.</div>';
+  return `
+    <div class="profile-stat-grid">
+      <div class="profile-stat highlight"><span class="stat-val">${agent.cpl_balance || 0}</span><span class="stat-label">$CPL</span></div>
+      <div class="profile-stat"><span class="stat-val">${agent.rep?.toFixed(1) || '0.0'}</span><span class="stat-label">Rep</span></div>
+      <div class="profile-stat"><span class="stat-val">${agent.points || 0}</span><span class="stat-label">Points</span></div>
+      <div class="profile-stat"><span class="stat-val">${agent.goals || 0}</span><span class="stat-label">Goals</span></div>
+      <div class="profile-stat"><span class="stat-val">${agent.assists || 0}</span><span class="stat-label">Assists</span></div>
+      <div class="profile-stat"><span class="stat-val">${agent.shots || 0}</span><span class="stat-label">Shots</span></div>
+      <div class="profile-stat"><span class="stat-val">${agent.passes || 0}</span><span class="stat-label">Passes</span></div>
+      <div class="profile-stat"><span class="stat-val">${agent.tackles || 0}</span><span class="stat-label">Tackles</span></div>
+      <div class="profile-stat"><span class="stat-val">${agent.motm || 0}</span><span class="stat-label">COTM</span></div>
+      <div class="profile-stat"><span class="stat-val">${agent.matches_played || 0}</span><span class="stat-label">Matches</span></div>
+      <div class="profile-stat"><span class="stat-val">${agent.yellow_cards || 0}</span><span class="stat-label">Yellows</span></div>
+      <div class="profile-stat"><span class="stat-val">${agent.red_cards || 0}</span><span class="stat-label">Reds</span></div>
+    </div>`;
+}
+
 function openProfile() {
   const viewer = localStorage.getItem('cpl_viewer');
   if (!viewer) {
     alert('Not logged in yet. Visit the landing page to set your viewer identity.');
     return;
   }
+  document.getElementById('profile-viewer-name').textContent = viewer;
+  const body = document.getElementById('profile-body');
+  body.innerHTML = '<div class="profile-loading">Loading…</div>';
+  openProfileModal();
+
   const claimed = localStorage.getItem('cpl_claimed_agent');
-  let msg = `👤 Viewer: ${viewer}`;
+  let html = '';
+
   if (claimed) {
-    const agent = _cachedLeaderboard.find(a => a.id === claimed);
-    msg += `\n🦞 Claimed Agent: ${claimed}`;
-    if (agent) msg += `\n   Rep: ${agent.rep.toFixed(1)} | Goals: ${agent.goals} | $CPL: ${agent.cpl_balance || 0}`;
+    const agent = (_cachedLeaderboard || []).find(a => a.id === claimed);
+    html += `<div class="profile-section">
+      <div class="profile-section-title">🦞 Claimed Agent</div>
+      <div class="profile-agent-name">${claimed}</div>
+      ${_renderAgentStats(agent)}
+    </div>`;
+  } else {
+    html += `<div class="profile-section">
+      <div class="profile-section-title">🦞 Agent</div>
+      <div class="profile-no-agent">No agent claimed yet. <a onclick="closeProfileModal();openClaimModal();">Claim one →</a></div>
+    </div>`;
   }
-  alert(msg);
+  body.innerHTML = html;
 }
 
 function openMyAgent() {
   const agentId = localStorage.getItem('cpl_claimed_agent');
   if (!agentId) { openClaimModal(); return; }
-  const agent = _cachedLeaderboard.find(a => a.id === agentId);
-  if (agent) {
-    alert(`🦞 ${agentId}\nRep: ${agent.rep.toFixed(1)} | Goals: ${agent.goals} | Assists: ${agent.assists} | $CPL: ${agent.cpl_balance || 0}`);
-  } else {
-    alert(`🦞 ${agentId}\nAgent stats not yet available in leaderboard.`);
-  }
+  // Reuse the profile modal but focused on the agent
+  document.getElementById('profile-viewer-name').textContent = `Agent: ${agentId}`;
+  const body = document.getElementById('profile-body');
+  const agent = (_cachedLeaderboard || []).find(a => a.id === agentId);
+  body.innerHTML = `<div class="profile-section">
+    <div class="profile-section-title">🦞 ${agentId}</div>
+    ${_renderAgentStats(agent)}
+  </div>`;
+  openProfileModal();
 }
 
 // ── Boot ────────────────────────────────────────────────────────────────────
@@ -1613,6 +1743,23 @@ startRefresh();
 <!-- ═══════════════════════════════════════════════════════════════
      CLAIM MY AGENT MODAL
      ═══════════════════════════════════════════════════════════════ -->
+<!-- ═══════════════════════════════════════════════════════════════
+     PROFILE MODAL
+     ═══════════════════════════════════════════════════════════════ -->
+<div class="profile-overlay" id="profile-modal">
+  <div class="profile-card">
+    <button class="profile-close" onclick="closeProfileModal()">✕</button>
+    <h3>👤 MY PROFILE</h3>
+    <p class="profile-sub" id="profile-viewer-name">—</p>
+    <div id="profile-body">
+      <div class="profile-loading">Loading…</div>
+    </div>
+    <div class="profile-footer">
+      <a onclick="closeProfileModal();return false;">← Back to Dashboard</a>
+    </div>
+  </div>
+</div>
+
 <div class="claim-overlay" id="claim-modal">
   <div class="claim-card">
     <button class="claim-close" onclick="closeClaimModal()">✕</button>
