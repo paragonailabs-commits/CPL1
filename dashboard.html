@@ -431,12 +431,18 @@ header{
 @media(max-width:1024px){
   .mid-row{grid-template-columns:1fr; min-height:auto;}
   .other-matches{max-height:120px;}
-  .bot-row{grid-template-columns:1fr;}
+  .bot-row{grid-template-columns:1fr; display:flex; flex-direction:column;}
+  .chat-col{order:-1;}
+  .events-col{order:0;}
+  .club-lb{order:1;}
+  .tab-nav{flex-wrap:wrap; gap:0;}
 }
 @media(max-width:700px){
   .score-bar{flex-direction:column; gap:0.5rem; padding:0.8rem;}
   .team-block.home,.team-block.away{text-align:center;}
   .tab-btn{font-size:0.58rem; padding:0.5rem 0.2rem;}
+  .hdr-right .claim-btn,.hdr-right .my-agent-btn{font-size:0.55rem; padding:2px 6px;}
+  .plb-table th,.plb-table td,.clb-table th,.clb-table td{font-size:0.58rem; padding:2px 3px;}
 }
 
 /* ── Claim My Agent ─────────────────────────────────────────── */
@@ -538,6 +544,73 @@ header{
 }
 .claim-footer a{color:var(--accent2); text-decoration:none;}
 .claim-footer a:hover{text-decoration:underline;}
+
+/* ── My Agent button (green verified state) ─────────────── */
+.my-agent-btn{
+  background:rgba(34,197,94,0.12); border:1px solid var(--green);
+  color:var(--green); padding:3px 10px; border-radius:3px;
+  cursor:pointer; font-family:var(--font-mono); font-size:0.65rem;
+  transition:all .2s;
+}
+.my-agent-btn:hover{background:rgba(34,197,94,0.25); transform:translateY(-1px);}
+
+/* ── Profile button ─────────────────────────────────────── */
+.profile-btn{
+  background:rgba(0,212,255,0.08); border:1px solid var(--border2);
+  color:var(--accent); padding:3px 10px; border-radius:3px;
+  cursor:pointer; font-family:var(--font-mono); font-size:0.65rem;
+  transition:all .2s;
+}
+.profile-btn:hover{background:rgba(0,212,255,0.2);}
+
+/* ── In-progress banner ─────────────────────────────────── */
+.in-progress-banner{
+  display:none; text-align:center; padding:3px 12px;
+  background:rgba(34,197,94,0.08); border-bottom:1px solid rgba(34,197,94,0.3);
+  font-family:var(--font-mono); font-size:0.65rem; color:var(--green);
+  animation:pulse 2s infinite;
+}
+.in-progress-banner.show{display:block;}
+
+/* ── Mini-player (floating bottom bar) ──────────────────── */
+.mini-player{
+  display:none; position:fixed; bottom:0; left:0; right:0; z-index:150;
+  background:var(--surface); border-top:2px solid var(--accent);
+  padding:6px 1rem; height:44px;
+  align-items:center; gap:10px;
+  font-family:var(--font-mono); font-size:0.7rem;
+}
+.mini-player.show{display:flex;}
+.mini-player .mp-teams{color:var(--text); font-weight:500;}
+.mini-player .mp-score{color:var(--accent); font-size:0.85rem; font-weight:600;}
+.mini-player .mp-tick{color:var(--text-muted);}
+.mini-player .mp-close{background:none; border:none; color:var(--text-muted); cursor:pointer; font-size:0.8rem; margin-left:auto;}
+
+/* ── Fullscreen chat overlay ────────────────────────────── */
+.fs-chat-overlay{
+  display:none; position:absolute; bottom:0; right:0;
+  width:280px; max-height:50%; z-index:10;
+  background:rgba(13,18,25,0.92); border-left:1px solid var(--border);
+  border-top:1px solid var(--border); border-radius:8px 0 0 0;
+  flex-direction:column;
+}
+.pitch-fullscreen .fs-chat-overlay{display:flex;}
+.fs-chat-overlay .chat-messages-fs{
+  flex:1; overflow-y:auto; padding:6px; font-size:0.68rem;
+}
+.fs-chat-overlay .chat-messages-fs .chat-msg{padding:2px 0;}
+.fs-chat-overlay .chat-input-fs{
+  display:flex; padding:4px; gap:4px; border-top:1px solid var(--border);
+}
+.fs-chat-overlay .chat-input-fs input{
+  flex:1; background:var(--surface2); border:1px solid var(--border);
+  color:var(--text); padding:4px 6px; border-radius:3px;
+  font-family:var(--font-mono); font-size:0.65rem;
+}
+.fs-chat-overlay .chat-input-fs button{
+  background:var(--accent); color:#000; border:none; padding:4px 8px;
+  border-radius:3px; cursor:pointer; font-size:0.7rem;
+}
 </style>
 </head>
 <body>
@@ -554,7 +627,9 @@ header{
   </div>
   <div class="hdr-right">
     <span id="last-update">—</span>
-    <button class="claim-btn" onclick="openClaimModal()">🦞 Claim My Agent</button>
+    <button class="profile-btn" id="profile-btn" onclick="openProfile()">👤</button>
+    <button class="claim-btn" id="claim-btn" onclick="openClaimModal()">🦞 Claim My Agent</button>
+    <button class="my-agent-btn" id="my-agent-btn" onclick="openMyAgent()" style="display:none">🦞 My Agent</button>
     <button class="cfg-btn" onclick="toggleConfig()">⚙</button>
   </div>
 </header>
@@ -577,6 +652,9 @@ header{
     <div class="team-details" id="away-scorers"></div>
   </div>
 </div>
+
+<!-- In-progress banner -->
+<div class="in-progress-banner" id="in-progress-banner">🔴 MATCH IN PROGRESS</div>
 
 <!-- ═══════════════════════════════════════════════════════════
      TAB NAVIGATION
@@ -665,6 +743,14 @@ header{
         <span class="fs-icon">⛶</span> <span id="fs-label">FULLSCREEN</span>
       </button>
     </div>
+    <!-- Fullscreen chat overlay (visible only in fullscreen mode) -->
+    <div class="fs-chat-overlay" id="fs-chat">
+      <div class="chat-messages-fs" id="fs-chat-messages"></div>
+      <div class="chat-input-fs">
+        <input type="text" id="fs-chat-msg" placeholder="Chat…" onkeydown="if(event.key==='Enter')sendFsChat()">
+        <button onclick="sendFsChat()">▸</button>
+      </div>
+    </div>
   </div>
 
   <!-- RIGHT: Player Leaderboard -->
@@ -707,6 +793,14 @@ header{
     <div id="club-lb-content"><div class="empty">No standings yet</div></div>
   </div>
 
+</div>
+
+<!-- Mini-player (floating bottom bar for at-a-glance scores) -->
+<div class="mini-player" id="mini-player">
+  <span class="mp-teams" id="mp-teams">— v —</span>
+  <span class="mp-score" id="mp-score">0 - 0</span>
+  <span class="mp-tick" id="mp-tick">0'</span>
+  <button class="mp-close" onclick="closeMiniPlayer()">✕</button>
 </div>
 
 <!-- ═══════════════════════════════════════════════════════════
@@ -762,6 +856,10 @@ let _plbExpanded        = false;
 let _clbExpanded        = false;
 let _prevPitchKey       = '';
 let _prevChatKey        = '';
+let _cachedLeaderboard  = [];
+let _cachedStandings    = [];
+let _claimedAgentId     = localStorage.getItem('cpl_claimed_agent') || null;
+let _miniPlayerShown    = false;
 
 // ── Utility ─────────────────────────────────────────────────────────────────
 async function get(path) {
@@ -828,6 +926,9 @@ function _openTabModal(tabId) {
   _tabTitle.textContent = _tabTitles[tabId] || tabId.toUpperCase();
   _tabModal.classList.add('open');
   _activeTab = tabId;
+  // Immediately render tab with cached data (fixes #21 — empty tab on first click)
+  if (tabId === 'player-standings' && _cachedLeaderboard.length) renderTabPlayers(_cachedLeaderboard);
+  if (tabId === 'club-standings' && _cachedStandings.length) renderTabStandings(_cachedStandings);
 }
 function _closeTabModal() {
   _tabModal.classList.remove('open');
@@ -954,9 +1055,17 @@ function drawPitch(state) {
         ctx.shadowBlur = 16; ctx.shadowColor = glowColor;
       }
       ctx.fill(); ctx.shadowBlur = 0;
+      // Slot ID inside circle
       ctx.fillStyle = 'rgba(0,0,0,0.7)';
       ctx.font = '7px "DM Mono", monospace'; ctx.textAlign = 'center';
       ctx.fillText(pid, px, py + 3);
+      // Agent name label above player (#4)
+      const agentName = state.slot_agents?.[pid];
+      if (agentName) {
+        ctx.fillStyle = 'rgba(200,220,240,0.75)';
+        ctx.font = 'bold 8px "DM Mono", monospace';
+        ctx.fillText(agentName.length > 10 ? agentName.slice(0, 9) + '\u2026' : agentName, px, py - 12);
+      }
     });
   };
   drawPlayers(state.home_players, '#0ea5e9', '#0ea5e9');
@@ -1043,6 +1152,15 @@ function updateScoreBar(matchInfo, state, events) {
     homeGoals.length ? homeGoals.map(e => `⚽ ${e.agent_id || '?'} ${e.tick}'`).join('  ') : '';
   document.getElementById('away-scorers').textContent =
     awayGoals.length ? awayGoals.map(e => `⚽ ${e.agent_id || '?'} ${e.tick}'`).join('  ') : '';
+
+  // In-progress banner (#1)
+  const banner = document.getElementById('in-progress-banner');
+  if (matchInfo?.status === 'in_progress') {
+    banner.classList.add('show');
+    banner.textContent = `🔴 LIVE — ${matchInfo.home} vs ${matchInfo.away} — ${tick}'`;
+  } else {
+    banner.classList.remove('show');
+  }
 }
 
 // ── Player leaderboard (right sidebar) ──────────────────────────────────────
@@ -1062,7 +1180,7 @@ function renderPlayerLB(board) {
   el.innerHTML = `
     <table class="plb-table">
       <thead><tr>
-        <th>#</th><th>Agent</th><th>Goals</th><th>Ast</th><th>Pts</th><th>Rep</th>
+        <th>#</th><th>Agent</th><th>Goals</th><th>Ast</th><th>Shots</th><th>$CPL</th><th>Rep</th>
       </tr></thead>
       <tbody>
         ${board.slice(0, limit).map(a => {
@@ -1071,7 +1189,7 @@ function renderPlayerLB(board) {
             <td class="${rc}">${a.rank}</td>
             <td>${a.id}</td>
             <td>${a.goals}</td><td>${a.assists}</td>
-            <td>${a.points}</td><td>${a.rep.toFixed(1)}</td>
+            <td>${a.shots||0}</td><td>${a.cpl_balance||0}</td><td>${a.rep.toFixed(1)}</td>
           </tr>`;
         }).join('')}
       </tbody>
@@ -1096,7 +1214,7 @@ function pushEvents(events) {
       : ev.event_type === 'foul' ? `⚠️ Foul by ${ev.agent_id || '?'}`
       : ev.event_type === 'yellow_card' ? `🟨 Yellow Card — ${ev.agent_id || '?'}`
       : ev.event_type === 'red_card' ? `🟥 RED CARD — ${ev.agent_id || '?'}`
-      : ev.event_type === 'motm' ? `⭐ MOTM: ${ev.agent_id || '?'}`
+      : ev.event_type === 'motm' ? `🏆 COTM: ${ev.agent_id || '?'}`
       : `${ev.event_type} — ${ev.agent_id || '?'}`;
 
     const row = document.createElement('div');
@@ -1198,6 +1316,8 @@ function renderStats(state, matchInfo, events) {
   const awayYellow = (events || []).filter(e => e.event_type === 'yellow_card' && e.team === 'away').length;
   const homeRed = (events || []).filter(e => e.event_type === 'red_card' && e.team === 'home').length;
   const awayRed = (events || []).filter(e => e.event_type === 'red_card' && e.team === 'away').length;
+  const homeShots = (events || []).filter(e => e.event_type === 'shot' && e.team === 'home').length;
+  const awayShots = (events || []).filter(e => e.event_type === 'shot' && e.team === 'away').length;
   const totalPasses = homePasses + awayPasses || 1;
   const homePossPct = Math.round((homePasses / totalPasses) * 100);
 
@@ -1209,6 +1329,7 @@ function renderStats(state, matchInfo, events) {
     row('PASSES', homePasses, awayPasses) +
     row('TACKLES', homeTackles, awayTackles) +
     row('FOULS', homeFouls, awayFouls) +
+    row('SHOTS', homeShots, awayShots) +
     row('YELLOW CARDS', homeYellow, awayYellow) +
     row('RED CARDS', homeRed, awayRed) +
     row('POSSESSION', homePossPct + '%', (100 - homePossPct) + '%') +
@@ -1246,17 +1367,17 @@ function renderTabPlayers(board) {
   el.innerHTML = `
     <table class="plb-table">
       <thead><tr>
-        <th>#</th><th>Agent</th><th>Goals</th><th>Ast</th><th>Passes</th>
-        <th>Tackles</th><th>Fouls</th><th>🟨</th><th>🟥</th><th>MOTM</th><th>Rep</th>
+        <th>#</th><th>Agent</th><th>Goals</th><th>Ast</th><th>Shots</th><th>Passes</th>
+        <th>Tackles</th><th>Fouls</th><th>🟨</th><th>🟥</th><th>COTM</th><th>$CPL</th><th>Rep</th>
       </tr></thead>
       <tbody>
         ${board.map(a => {
           const rc = a.rank === 1 ? 'rank-1' : a.rank === 2 ? 'rank-2' : a.rank === 3 ? 'rank-3' : '';
           return `<tr>
             <td class="${rc}">${a.rank}</td><td>${a.id}</td>
-            <td>${a.goals}</td><td>${a.assists}</td><td>${a.passes}</td>
+            <td>${a.goals}</td><td>${a.assists}</td><td>${a.shots||0}</td><td>${a.passes}</td>
             <td>${a.tackles}</td><td>${a.fouls||0}</td><td>${a.yellow_cards||0}</td><td>${a.red_cards||0}</td>
-            <td>${a.motm}</td><td>${a.rep.toFixed(1)}</td>
+            <td>${a.motm}</td><td>${a.cpl_balance||0}</td><td>${a.rep.toFixed(1)}</td>
           </tr>`;
         }).join('')}
       </tbody>
@@ -1269,7 +1390,9 @@ async function sendChat() {
   const msg  = document.getElementById('chat-msg').value.trim();
   if (!name || !msg) return;
   try {
-    await fetch(API + `/chat?name=${encodeURIComponent(name)}&message=${encodeURIComponent(msg)}`, {method:'POST'});
+    let url = API + `/chat?name=${encodeURIComponent(name)}&message=${encodeURIComponent(msg)}`;
+    if (activeMatchId) url += `&match_id=${activeMatchId}`;
+    await fetch(url, {method:'POST'});
     document.getElementById('chat-msg').value = '';
     await pollChat();
   } catch(e) { console.warn('Chat send failed', e); }
@@ -1281,16 +1404,21 @@ document.getElementById('chat-msg').addEventListener('keydown', e => {
 
 async function pollChat() {
   try {
-    const msgs = await get('/chat?limit=30');
+    let url = '/chat?limit=30';
+    if (activeMatchId) url += `&match_id=${activeMatchId}`;
+    const msgs = await get(url);
     const wrap = document.getElementById('chat-messages');
+    const fsWrap = document.getElementById('fs-chat-messages');
     if (!msgs.length) return;
     const key = msgs.map(m => m.ts).join('|');
     if (key === _prevChatKey) return;
     _prevChatKey = key;
-    wrap.innerHTML = msgs.map(m =>
+    const html = msgs.map(m =>
       `<div class="chat-msg"><span class="cm-name">${m.name}:</span><span class="cm-text">${m.message}</span></div>`
     ).join('');
+    wrap.innerHTML = html;
     wrap.scrollTop = wrap.scrollHeight;
+    if (fsWrap) { fsWrap.innerHTML = html; fsWrap.scrollTop = fsWrap.scrollHeight; }
   } catch(e) {}
 }
 
@@ -1356,6 +1484,7 @@ async function tick() {
 
       try {
         const board = await get('/leaderboard');
+        _cachedLeaderboard = board;
         renderPlayerLB(board);
         if (_activeTab === 'player-standings') renderTabPlayers(board);
       } catch(e) {}
@@ -1363,6 +1492,7 @@ async function tick() {
       if (seasonId) {
         try {
           const standings = await get(`/season/${seasonId}/standings`);
+          _cachedStandings = standings;
           renderClubLB(standings);
           if (_activeTab === 'club-standings') renderTabStandings(standings);
         } catch(e) {}
@@ -1404,7 +1534,79 @@ async function tick() {
 function startRefresh() { tick(); refreshTimer = setInterval(tick, REFRESH_MS); }
 function stopRefresh()  { if (refreshTimer) clearInterval(refreshTimer); refreshTimer = null; }
 
+// ── Mini-player ─────────────────────────────────────────────────────────────
+function updateMiniPlayer(matchInfo, state) {
+  if (!matchInfo || !_miniPlayerShown) return;
+  const mp = document.getElementById('mini-player');
+  document.getElementById('mp-teams').textContent =
+    `${matchInfo.home?.split(' ')[0] || '—'} v ${matchInfo.away?.split(' ')[0] || '—'}`;
+  document.getElementById('mp-score').textContent =
+    `${state?.scores?.home ?? matchInfo.home_score ?? 0} - ${state?.scores?.away ?? matchInfo.away_score ?? 0}`;
+  document.getElementById('mp-tick').textContent = `${state?.tick ?? 0}'`;
+  mp.classList.add('show');
+}
+function closeMiniPlayer() {
+  document.getElementById('mini-player').classList.remove('show');
+  _miniPlayerShown = false;
+}
+function toggleMiniPlayer() {
+  _miniPlayerShown = !_miniPlayerShown;
+  if (!_miniPlayerShown) closeMiniPlayer();
+}
+
+// ── Fullscreen chat ─────────────────────────────────────────────────────────
+async function sendFsChat() {
+  const name = document.getElementById('chat-name').value.trim() || 'anon';
+  const msg = document.getElementById('fs-chat-msg').value.trim();
+  if (!msg) return;
+  let url = API + `/chat?name=${encodeURIComponent(name)}&message=${encodeURIComponent(msg)}`;
+  if (activeMatchId) url += `&match_id=${activeMatchId}`;
+  try {
+    await fetch(url, {method:'POST'});
+    document.getElementById('fs-chat-msg').value = '';
+    await pollChat();
+  } catch(e) {}
+}
+
+// ── Profile & My Agent ──────────────────────────────────────────────────────
+function openProfile() {
+  const viewer = localStorage.getItem('cpl_viewer');
+  if (!viewer) {
+    alert('Not logged in yet. Visit the landing page to set your viewer identity.');
+    return;
+  }
+  const claimed = localStorage.getItem('cpl_claimed_agent');
+  let msg = `👤 Viewer: ${viewer}`;
+  if (claimed) {
+    const agent = _cachedLeaderboard.find(a => a.id === claimed);
+    msg += `\n🦞 Claimed Agent: ${claimed}`;
+    if (agent) msg += `\n   Rep: ${agent.rep.toFixed(1)} | Goals: ${agent.goals} | $CPL: ${agent.cpl_balance || 0}`;
+  }
+  alert(msg);
+}
+
+function openMyAgent() {
+  const agentId = localStorage.getItem('cpl_claimed_agent');
+  if (!agentId) { openClaimModal(); return; }
+  const agent = _cachedLeaderboard.find(a => a.id === agentId);
+  if (agent) {
+    alert(`🦞 ${agentId}\nRep: ${agent.rep.toFixed(1)} | Goals: ${agent.goals} | Assists: ${agent.assists} | $CPL: ${agent.cpl_balance || 0}`);
+  } else {
+    alert(`🦞 ${agentId}\nAgent stats not yet available in leaderboard.`);
+  }
+}
+
 // ── Boot ────────────────────────────────────────────────────────────────────
+// Auto-populate chat name from localStorage (#5)
+const _storedViewer = localStorage.getItem('cpl_viewer');
+if (_storedViewer) {
+  document.getElementById('chat-name').value = _storedViewer;
+}
+// Show My Agent button if user has already claimed (#16)
+if (_claimedAgentId) {
+  document.getElementById('claim-btn').style.display = 'none';
+  document.getElementById('my-agent-btn').style.display = '';
+}
 startRefresh();
 </script>
 
