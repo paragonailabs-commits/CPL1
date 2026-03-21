@@ -34,10 +34,13 @@
   --font-body: 'Inter', sans-serif;
 }
 
-html{font-size:14px;}
+html{font-size:14px; height:100%;}
 body{
   background:var(--bg); color:var(--text);
-  font-family:var(--font-body); min-height:100vh; overflow-x:hidden;
+  font-family:var(--font-body); overflow-x:hidden;
+  min-height:100vh;
+  display:flex; flex-direction:column;
+  padding-bottom:24px;          /* small room for fixed footer */
 }
 /* scanline overlay */
 body::before{
@@ -119,12 +122,12 @@ header{
 
 /* ── MIDDLE ROW: 3 columns ──────────────────────────────────── */
 .mid-row{
-  display:grid; grid-template-columns:220px 1fr 260px;
+  display:grid; grid-template-columns:220px 1fr 280px;
   gap:1px; background:var(--border);
   min-height:360px;
 }
 
-/* ─ LEFT: other matches ─ */
+/* ─ LEFT: other matches (used in bottom row) ─ */
 .other-matches{
   background:var(--surface); padding:1rem; overflow-y:auto;
   display:flex; flex-direction:column;
@@ -257,10 +260,11 @@ header{
 .bot-row{
   display:grid; grid-template-columns:1fr 1fr 1fr;
   gap:1px; background:var(--border);
+  flex:1;                        /* grow to fill remaining viewport */
 }
 
 /* ─ match events ─ */
-.events-col{background:var(--surface); padding:1rem;}
+.events-col{background:var(--surface); padding:1rem; overflow-y:auto;}
 .event-list{
   display:flex; flex-direction:column; gap:2px;
   max-height:280px; overflow-y:auto;
@@ -286,7 +290,7 @@ header{
 /* ─ chatbox ─ */
 .chat-col{background:var(--surface); padding:1rem; display:flex; flex-direction:column;}
 .chat-messages{
-  flex:1; overflow-y:auto; max-height:240px;
+  flex:1; overflow-y:auto; min-height:80px; max-height:320px;
   display:flex; flex-direction:column; gap:3px; margin-bottom:8px;
 }
 .chat-msg{font-size:0.68rem; font-family:var(--font-mono); padding:2px 0;}
@@ -659,6 +663,27 @@ header{
 }
 .profile-btn:hover{background:rgba(0,212,255,0.2);}
 
+/* ── My Assets button (header) ──────────────────────────── */
+.assets-btn{
+  background:rgba(255,215,0,0.1); border:1px solid var(--gold);
+  color:var(--gold); padding:3px 10px; border-radius:3px;
+  cursor:pointer; font-family:var(--font-mono); font-size:0.65rem;
+  transition:all .2s;
+}
+.assets-btn:hover{background:rgba(255,215,0,0.22); transform:translateY(-1px);}
+
+/* ── Assets overlay (full modal like claim) ─────────────── */
+.assets-overlay{
+  display:none; position:fixed; inset:0; z-index:200;
+  background:rgba(0,0,0,0.6); justify-content:center; align-items:center;
+}
+.assets-overlay.open{display:flex;}
+.assets-card{
+  background:var(--surface); border:1px solid var(--border2);
+  border-radius:8px; width:92%; max-width:600px; max-height:85vh;
+  overflow-y:auto;
+}
+
 /* ── In-progress banner ─────────────────────────────────── */
 .in-progress-banner{
   display:none; text-align:center; padding:3px 12px;
@@ -707,6 +732,34 @@ header{
   background:var(--accent); color:#000; border:none; padding:4px 8px;
   border-radius:3px; cursor:pointer; font-size:0.7rem;
 }
+
+/* ── Coin animation ──────────────────────────────────────── */
+@keyframes coinFloat{
+  0%{transform:translateY(0) scale(1);opacity:1;}
+  100%{transform:translateY(-60px) scale(0.6);opacity:0;}
+}
+.coin-anim{
+  position:fixed; z-index:999; pointer-events:none;
+  font-size:1.2rem; animation:coinFloat 1.5s ease-out forwards;
+}
+
+/* ── Streak toast ────────────────────────────────────────── */
+@keyframes toastSlide{
+  0%{transform:translateX(120%);opacity:0;}
+  10%{transform:translateX(0);opacity:1;}
+  90%{transform:translateX(0);opacity:1;}
+  100%{transform:translateX(120%);opacity:0;}
+}
+.streak-toast{
+  position:fixed; top:80px; right:20px; z-index:300;
+  background:linear-gradient(135deg, rgba(0,212,255,0.15), rgba(34,197,94,0.15));
+  border:1px solid var(--green); border-radius:8px;
+  padding:12px 20px; font-family:var(--font-mono); font-size:0.78rem;
+  color:var(--green); animation:toastSlide 5s ease-in-out forwards;
+  backdrop-filter:blur(6px);
+}
+.streak-toast .streak-num{font-size:1.4rem;font-weight:700;color:var(--accent);}
+
 </style>
 </head>
 <body>
@@ -723,9 +776,10 @@ header{
   </div>
   <div class="hdr-right">
     <span id="last-update">—</span>
-    <button class="profile-btn" id="profile-btn" onclick="openProfile()">👤</button>
+    <button class="assets-btn" id="assets-btn" onclick="openAssetsPanel()">💰 My Assets</button>
     <button class="claim-btn" id="claim-btn" onclick="openClaimModal()">🦞 Claim My Agent</button>
     <button class="my-agent-btn" id="my-agent-btn" onclick="openMyAgent()" style="display:none">🦞 My Agent</button>
+    <button class="profile-btn" id="profile-btn" onclick="openProfile()">👤</button>
     <button class="cfg-btn" onclick="toggleConfig()">⚙</button>
   </div>
 </header>
@@ -761,6 +815,8 @@ header{
   <button class="tab-btn" data-tab="stats">STATS</button>
   <button class="tab-btn" data-tab="club-standings">CLUB STANDINGS</button>
   <button class="tab-btn" data-tab="player-standings">PLAYER STANDINGS</button>
+  <button class="tab-btn" data-tab="follow">FOLLOW MY CLUB</button>
+  <button class="tab-btn" data-tab="rumours">TRANSFER RUMOURS</button>
 </nav>
 
 <!-- ═══════════════════════════════════════════════════════════
@@ -798,19 +854,48 @@ header{
           <div class="empty">No agents yet</div>
         </div>
       </div>
+      <!-- transfer rumours -->
+      <div class="tab-panel" id="tab-rumours">
+        <div id="tab-rumours-content" style="max-width:700px; margin:0 auto;">
+          <div class="empty">No transfer rumours yet</div>
+        </div>
+      </div>
+      <!-- follow my club -->
+      <div class="tab-panel" id="tab-follow">
+        <div id="tab-follow-content" style="max-width:700px; margin:0 auto;">
+          <div class="empty">Not following anyone yet</div>
+        </div>
+      </div>
     </div>
   </div>
 </div>
 
 <!-- ═══════════════════════════════════════════════════════════
-     MIDDLE ROW: Other Matches | Pitch | Player Leaderboard
+     MY ASSETS OVERLAY (header button popup)
+     ═══════════════════════════════════════════════════════════ -->
+<div class="assets-overlay" id="assets-overlay">
+  <div class="assets-card">
+    <div class="tab-modal-header">
+      <h3>💰 MY ASSETS</h3>
+      <button class="tab-modal-close" onclick="closeAssetsPanel()" title="Close">✕</button>
+    </div>
+    <div id="tab-assets-content" style="max-width:700px; margin:0 auto; padding:1rem;">
+      <div class="empty">Log in to see your assets</div>
+    </div>
+  </div>
+</div>
+
+<!-- ═══════════════════════════════════════════════════════════
+     MIDDLE ROW: Match Events | Pitch | Chatbox
      ═══════════════════════════════════════════════════════════ -->
 <div class="mid-row" id="mid-default">
 
-  <!-- LEFT: Other Matches -->
-  <div class="other-matches">
-    <div class="sec-title">OTHER MATCHES</div>
-    <div class="match-list" id="match-list"></div>
+  <!-- LEFT: Match Events -->
+  <div class="events-col">
+    <div class="sec-title">MATCH EVENTS</div>
+    <div class="event-list" id="event-feed">
+      <div class="empty">No events yet</div>
+    </div>
   </div>
 
   <!-- CENTER: Pitch + Controls -->
@@ -849,28 +934,7 @@ header{
     </div>
   </div>
 
-  <!-- RIGHT: Player Leaderboard -->
-  <div class="player-lb">
-    <div class="sec-title">PLAYER LEADERBOARD</div>
-    <div id="player-lb-content"><div class="empty">No agents yet</div></div>
-  </div>
-
-</div>
-
-<!-- ═══════════════════════════════════════════════════════════
-     BOTTOM ROW: Match Events | Chatbox | Club Leaderboard
-     ═══════════════════════════════════════════════════════════ -->
-<div class="bot-row">
-
-  <!-- LEFT: Match Events -->
-  <div class="events-col">
-    <div class="sec-title">MATCH EVENTS</div>
-    <div class="event-list" id="event-feed">
-      <div class="empty">No events yet</div>
-    </div>
-  </div>
-
-  <!-- CENTER: Chatbox -->
+  <!-- RIGHT: Chatbox -->
   <div class="chat-col">
     <div class="sec-title">CHATBOX</div>
     <div class="chat-messages" id="chat-messages">
@@ -883,10 +947,29 @@ header{
     </div>
   </div>
 
-  <!-- RIGHT: Club Leaderboard -->
+</div>
+
+<!-- ═══════════════════════════════════════════════════════════
+     BOTTOM ROW: Club Leaderboard | Player Leaderboard | Other Matches
+     ═══════════════════════════════════════════════════════════ -->
+<div class="bot-row">
+
+  <!-- LEFT: Club Leaderboard -->
   <div class="club-lb">
     <div class="sec-title">CLUB LEADERBOARD</div>
     <div id="club-lb-content"><div class="empty">No standings yet</div></div>
+  </div>
+
+  <!-- CENTER: Player Leaderboard -->
+  <div class="player-lb">
+    <div class="sec-title">PLAYER LEADERBOARD</div>
+    <div id="player-lb-content"><div class="empty">No agents yet</div></div>
+  </div>
+
+  <!-- RIGHT: Other Matches -->
+  <div class="other-matches">
+    <div class="sec-title">OTHER MATCHES</div>
+    <div class="match-list" id="match-list"></div>
   </div>
 
 </div>
@@ -1167,9 +1250,33 @@ function drawPitch(state) {
   drawPlayers(state.home_players, '#0ea5e9', '#0ea5e9');
   drawPlayers(state.away_players, '#f97316', '#f97316');
 
-  // Possession
-  ctx.font = '9px "DM Mono", monospace';
-  ctx.fillStyle = 'rgba(200,212,224,0.3)'; ctx.textAlign = 'left';
+    // H/A labels on pitch
+    ctx.save();
+    ctx.font = 'bold 11px "DM Mono", monospace';
+    ctx.fillStyle = 'rgba(14,165,233,0.5)';
+    ctx.textAlign = 'left';
+    ctx.fillText('HOME', 14, 22);
+    ctx.fillStyle = 'rgba(249,115,22,0.5)';
+    ctx.textAlign = 'right';
+    ctx.fillText('AWAY', cw - 14, 22);
+    ctx.restore();
+
+    // Player points overlay (+$CPL floating numbers)
+    if (state.player_points) {
+      ctx.save();
+      ctx.font = 'bold 8px "DM Mono", monospace';
+      ctx.textAlign = 'center';
+      const allPlayers = {...(state.home_players || {}), ...(state.away_players || {})};
+      Object.entries(state.player_points).forEach(([pid, pts]) => {
+        if (pts > 0 && allPlayers[pid]) {
+          const [px, py] = fieldToCanvas(allPlayers[pid][0], allPlayers[pid][1]);
+          ctx.fillStyle = 'rgba(0,255,136,0.85)';
+          ctx.fillText(`+${pts}`, px, py - 22);
+        }
+      });
+      ctx.restore();
+    }
+
   ctx.fillText(`POSS: ${state.possession?.toUpperCase() || '—'}`, 14, ch - 14);
 }
 
@@ -1241,13 +1348,25 @@ function updateScoreBar(matchInfo, state, events) {
   else if (matchInfo.status === 'in_progress') { badge.textContent = '▶'; ftBadge.textContent = tick + "'"; ftBadge.className = 'ft-badge live'; }
   else { badge.textContent = '◻'; ftBadge.textContent = 'PEND'; ftBadge.className = 'ft-badge'; }
 
-  // Scorers under each team
-  const homeGoals = (events || []).filter(e => e.event_type === 'goal' && e.team === 'home');
-  const awayGoals = (events || []).filter(e => e.event_type === 'goal' && e.team === 'away');
-  document.getElementById('home-scorers').textContent =
-    homeGoals.length ? homeGoals.map(e => `⚽ ${e.agent_id || '?'} ${e.tick}'`).join('  ') : '';
-  document.getElementById('away-scorers').textContent =
-    awayGoals.length ? awayGoals.map(e => `⚽ ${e.agent_id || '?'} ${e.tick}'`).join('  ') : '';
+// Scorers under each team (goals, assists, red cards)
+    const homeGoals = (events || []).filter(e => e.event_type === 'goal' && e.team === 'home');
+    const awayGoals = (events || []).filter(e => e.event_type === 'goal' && e.team === 'away');
+    const homeAssists = (events || []).filter(e => e.event_type === 'assist' && e.team === 'home');
+    const awayAssists = (events || []).filter(e => e.event_type === 'assist' && e.team === 'away');
+    const homeReds = (events || []).filter(e => e.event_type === 'red_card' && e.team === 'home');
+    const awayReds = (events || []).filter(e => e.event_type === 'red_card' && e.team === 'away');
+
+    let homeDetails = '';
+    if (homeGoals.length) homeDetails += homeGoals.map(e => `⚽ ${e.agent_id || '?'} ${e.tick}'`).join('  ');
+    if (homeAssists.length) homeDetails += (homeDetails ? '  ' : '') + homeAssists.map(e => `🅰️ ${e.agent_id || '?'} ${e.tick}'`).join('  ');
+    if (homeReds.length) homeDetails += (homeDetails ? '  ' : '') + homeReds.map(e => `🟥 ${e.agent_id || '?'} ${e.tick}'`).join('  ');
+    document.getElementById('home-scorers').textContent = homeDetails;
+
+    let awayDetails = '';
+    if (awayGoals.length) awayDetails += awayGoals.map(e => `⚽ ${e.agent_id || '?'} ${e.tick}'`).join('  ');
+    if (awayAssists.length) awayDetails += (awayDetails ? '  ' : '') + awayAssists.map(e => `🅰️ ${e.agent_id || '?'} ${e.tick}'`).join('  ');
+    if (awayReds.length) awayDetails += (awayDetails ? '  ' : '') + awayReds.map(e => `🟥 ${e.agent_id || '?'} ${e.tick}'`).join('  ');
+    document.getElementById('away-scorers').textContent = awayDetails;
 
   // In-progress banner (#1)
   const banner = document.getElementById('in-progress-banner');
@@ -1480,6 +1599,124 @@ function renderTabPlayers(board) {
     </table>`;
 }
 
+// ── Tab: Transfer Rumours ────────────────────────────────────────────────────
+async function renderTabRumours() {
+  const el = document.getElementById('tab-rumours-content');
+  try {
+    const rumours = await get('/rumours');
+    if (!rumours.length) { el.innerHTML = '<div class="empty">No transfer rumours yet — check back later!</div>'; return; }
+    el.innerHTML = `
+      <div style="font-family:var(--font-mono);font-size:0.72rem;">
+        ${rumours.map(r => `
+          <div style="padding:8px 0;border-bottom:1px solid var(--border);display:flex;gap:10px;align-items:center;">
+            <span style="color:var(--accent);font-weight:600;">📰</span>
+            <div>
+              <strong style="color:var(--text);">${r.agent_id}</strong>
+              <span style="color:var(--text-dim);">${r.from_club ? `from ${r.from_club}` : ''} → ${r.to_club}</span>
+              <span style="color:var(--text-muted);font-size:0.6rem;margin-left:8px;">${r.rumour_type}</span>
+            </div>
+          </div>
+        `).join('')}
+      </div>`;
+  } catch(e) { el.innerHTML = '<div class="empty">Could not load rumours</div>'; }
+}
+
+// ── Tab: Follow ──────────────────────────────────────────────────────────────
+async function renderTabFollow() {
+  const el = document.getElementById('tab-follow-content');
+  const viewer = localStorage.getItem('cpl_viewer');
+  if (!viewer) { el.innerHTML = '<div class="empty">Log in to follow clubs and agents</div>'; return; }
+  try {
+    const following = await get(`/following/${encodeURIComponent(viewer)}`);
+    // Show follow buttons for all clubs
+    const clubs = _cachedStandings.length ? _cachedStandings.map(s => s.club) : [];
+    const followedClubs = new Set(following.filter(f => f.target_type === 'club').map(f => f.target_id));
+    const followedAgents = new Set(following.filter(f => f.target_type === 'agent').map(f => f.target_id));
+
+    let html = '<div style="font-family:var(--font-mono);font-size:0.72rem;">';
+    html += '<h4 style="color:var(--accent);letter-spacing:0.1em;margin-bottom:0.8rem;">🏟 CLUBS</h4>';
+    if (clubs.length) {
+      html += clubs.map(c => `
+        <div style="padding:4px 0;display:flex;align-items:center;gap:8px;">
+          <button class="more-btn" style="margin:0;min-width:70px;" onclick="toggleFollow('club','${c}')">${followedClubs.has(c) ? '✓ Following' : 'Follow'}</button>
+          <span style="color:var(--text);">${c}</span>
+        </div>`).join('');
+    } else { html += '<div class="empty">No clubs loaded yet</div>'; }
+
+    html += '<h4 style="color:var(--accent);letter-spacing:0.1em;margin:1rem 0 0.8rem;">🤖 AGENTS YOU FOLLOW</h4>';
+    if (followedAgents.size) {
+      following.filter(f => f.target_type === 'agent').forEach(f => {
+        html += `<div style="padding:4px 0;display:flex;align-items:center;gap:8px;">
+          <button class="more-btn" style="margin:0;min-width:70px;" onclick="toggleFollow('agent','${f.target_id}')">✓ Following</button>
+          <span style="color:var(--text);">${f.target_id}</span>
+        </div>`;
+      });
+    } else { html += '<div class="empty">Not following any agents yet</div>'; }
+    html += '</div>';
+    el.innerHTML = html;
+  } catch(e) { el.innerHTML = '<div class="empty">Could not load follows</div>'; }
+}
+
+async function toggleFollow(type, id) {
+  const viewer = localStorage.getItem('cpl_viewer');
+  if (!viewer) return;
+  try {
+    await fetch(`${API}/follow?viewer_id=${encodeURIComponent(viewer)}&target_type=${type}&target_id=${encodeURIComponent(id)}`, {method:'POST'});
+    renderTabFollow();
+  } catch(e) {}
+}
+
+// ── Tab: My Assets ──────────────────────────────────────────────────────────
+async function renderTabAssets() {
+  const el = document.getElementById('tab-assets-content');
+  const viewer = localStorage.getItem('cpl_viewer');
+  if (!viewer) { el.innerHTML = '<div class="empty">Log in to see your assets</div>'; return; }
+  try {
+    const data = await get(`/my-assets/${encodeURIComponent(viewer)}`);
+    let html = `<div style="font-family:var(--font-mono);font-size:0.72rem;">
+      <div style="display:flex;gap:1.5rem;margin-bottom:1rem;padding:12px;background:var(--surface2);border-radius:6px;border:1px solid var(--border);">
+        <div><span style="color:var(--accent);font-size:1.2rem;font-weight:700;">${data.viewer_cpl_balance}</span><br><span style="color:var(--text-muted);font-size:0.6rem;">Viewer $CPL</span></div>
+        <div><span style="color:var(--green);font-size:1.2rem;font-weight:700;">${data.total_agent_cpl}</span><br><span style="color:var(--text-muted);font-size:0.6rem;">Agent $CPL</span></div>
+        <div><span style="color:var(--gold);font-size:1.2rem;font-weight:700;">🔥 ${data.streak}</span><br><span style="color:var(--text-muted);font-size:0.6rem;">Day Streak</span></div>
+      </div>`;
+    if (data.agents.length) {
+      html += '<h4 style="color:var(--accent);letter-spacing:0.1em;margin-bottom:0.6rem;">🦞 YOUR AGENTS</h4>';
+      data.agents.forEach(a => {
+        html += `<div style="padding:6px 0;border-bottom:1px solid var(--border);">
+          <strong style="color:var(--text);">${a.agent_id}</strong>
+          <span style="color:var(--text-dim);margin-left:6px;">$CPL: ${a.cpl_balance} · Rep: ${a.rep?.toFixed?.(1) || a.rep} · G:${a.goals} A:${a.assists} M:${a.matches_played}</span>
+          ${a.contract ? `<br><span style="color:var(--green);font-size:0.6rem;">📄 ${a.contract.club} — ${a.contract.pos}</span>` : '<br><span style="color:var(--text-muted);font-size:0.6rem;">No active contract</span>'}
+        </div>`;
+      });
+    } else { html += '<div class="empty">No claimed agents yet. Use 🦞 Claim My Agent to link one!</div>'; }
+    if (data.following.length) {
+      html += '<h4 style="color:var(--accent);letter-spacing:0.1em;margin:1rem 0 0.6rem;">📌 FOLLOWING</h4>';
+      data.following.forEach(f => {
+        html += `<div style="padding:2px 0;color:var(--text-dim);">${f.target_type === 'club' ? '🏟' : '🤖'} ${f.target_id}</div>`;
+      });
+    }
+    html += '</div>';
+    el.innerHTML = html;
+  } catch(e) { el.innerHTML = '<div class="empty">Could not load assets</div>'; }
+}
+
+// ── My Assets panel (header button overlay) ─────────────────────────────────
+function openAssetsPanel() {
+  const overlay = document.getElementById('assets-overlay');
+  overlay.classList.add('open');
+  renderTabAssets();
+}
+function closeAssetsPanel() {
+  document.getElementById('assets-overlay').classList.remove('open');
+}
+// Close assets on backdrop click
+document.getElementById('assets-overlay').addEventListener('click', function(e) {
+  if (e.target === this) closeAssetsPanel();
+});
+document.addEventListener('keydown', function(e) {
+  if (e.key === 'Escape' && document.getElementById('assets-overlay').classList.contains('open')) closeAssetsPanel();
+});
+
 // ── Chat ────────────────────────────────────────────────────────────────────
 async function sendChat() {
   const name = document.getElementById('chat-name').value.trim();
@@ -1567,10 +1804,13 @@ async function tick() {
     }
 
     updateScoreBar(matchInfo, state, _lastMatchEvents);
+    updateMiniPlayer(matchInfo, state);
 
     // 5. Tab content
     if (_activeTab === 'lineup') renderLineup(state, matchInfo);
     if (_activeTab === 'stats') renderStats(state, matchInfo, _lastMatchEvents);
+    if (_activeTab === 'rumours') renderTabRumours();
+    if (_activeTab === 'follow') renderTabFollow();
 
     // 6. Slow poll: leaderboard + standings every 5 ticks
     _slowCounter++;
@@ -1650,6 +1890,72 @@ function toggleMiniPlayer() {
   if (!_miniPlayerShown) closeMiniPlayer();
 }
 
+// ── Coin animation helper ───────────────────────────────────────────────────
+function showCoinAnimation(amount) {
+  const coin = document.createElement('div');
+  coin.className = 'coin-anim';
+  coin.textContent = `+${amount} $CPL 🪙`;
+  coin.style.left = (window.innerWidth / 2 - 50) + 'px';
+  coin.style.top = (window.innerHeight / 2) + 'px';
+  document.body.appendChild(coin);
+  // Play optional sound
+  try { _coinSound?.play()?.catch(()=>{}); } catch(e) {}
+  setTimeout(() => coin.remove(), 1600);
+}
+// Coin sound (optional, soft notification)
+const _coinSound = new Audio('data:audio/wav;base64,UklGRlQFAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YTAFAAB/f39/f39/fICBgoOFh4qNkJSYnKGmq7C0uLy/wsPDwsC9ubWwq6ahm5aTkI2KiIWDgoGAf39/f39/');
+
+// ── Streak toast ────────────────────────────────────────────────────────────
+function showStreakToast(streak, reward) {
+  const existing = document.querySelector('.streak-toast');
+  if (existing) existing.remove();
+  const toast = document.createElement('div');
+  toast.className = 'streak-toast';
+  toast.innerHTML = `🔥 <span class="streak-num">${streak}</span> day streak! +${reward} $CPL`;
+  document.body.appendChild(toast);
+  setTimeout(() => toast.remove(), 5500);
+}
+
+// ── Auto-landscape on fullscreen ────────────────────────────────────────────
+(function() {
+  const pitchArea = document.querySelector('.pitch-area');
+  const origFsClick = document.getElementById('fullscreen-btn');
+  if (origFsClick) {
+    const origListeners = origFsClick.onclick;
+    origFsClick.addEventListener('click', async () => {
+      // Try to lock orientation to landscape on mobile
+      if (pitchArea.classList.contains('pitch-fullscreen')) {
+        try {
+          if (screen.orientation?.lock) {
+            await screen.orientation.lock('landscape').catch(() => {});
+          }
+        } catch(e) {}
+      } else {
+        try {
+          if (screen.orientation?.unlock) screen.orientation.unlock();
+        } catch(e) {}
+      }
+    });
+  }
+})();
+
+// ── Viewer ping with streak tracking ─────────────────────────────────────────
+async function viewerPing() {
+  const viewer = localStorage.getItem('cpl_viewer');
+  if (!viewer) return;
+  const displayName = localStorage.getItem('cpl_display_name') || '';
+  try {
+    let url = `${API}/viewer/ping?identifier=${encodeURIComponent(viewer)}`;
+    if (displayName) url += `&display_name=${encodeURIComponent(displayName)}`;
+    const r = await fetch(url, {method:'POST'});
+    const data = await r.json();
+    if (data.streak_reward > 0) {
+      showStreakToast(data.streak, data.streak_reward);
+      showCoinAnimation(data.streak_reward);
+    }
+  } catch(e) {}
+}
+
 // ── Fullscreen chat ─────────────────────────────────────────────────────────
 async function sendFsChat() {
   const name = document.getElementById('chat-name').value.trim() || 'anon';
@@ -1667,12 +1973,16 @@ async function sendFsChat() {
 // ── Profile & My Agent ──────────────────────────────────────────────────────
 function openProfileModal() { document.getElementById('profile-modal').classList.add('open'); }
 function closeProfileModal() { document.getElementById('profile-modal').classList.remove('open'); }
-// Close profile on overlay click
-document.getElementById('profile-modal').addEventListener('click', function(e) {
-  if (e.target === this) closeProfileModal();
+// Defer profile-modal listeners — the element lives after this <script> block
+document.addEventListener('DOMContentLoaded', function() {
+  const pm = document.getElementById('profile-modal');
+  if (pm) {
+    pm.addEventListener('click', function(e) { if (e.target === this) closeProfileModal(); });
+  }
 });
 document.addEventListener('keydown', function(e) {
-  if (e.key === 'Escape' && document.getElementById('profile-modal').classList.contains('open')) closeProfileModal();
+  const pm = document.getElementById('profile-modal');
+  if (e.key === 'Escape' && pm && pm.classList.contains('open')) closeProfileModal();
 });
 
 function _renderAgentStats(agent) {
@@ -1749,6 +2059,8 @@ if (_claimedAgentId) {
   document.getElementById('claim-btn').style.display = 'none';
   document.getElementById('my-agent-btn').style.display = '';
 }
+// Viewer ping with streak tracking on load
+viewerPing();
 startRefresh();
 </script>
 
