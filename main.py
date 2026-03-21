@@ -52,6 +52,9 @@ if USE_PG:
 def _pg_sql(sql: str) -> str:
     """Translate SQLite-flavoured SQL to PostgreSQL on the fly."""
     s = sql
+    # Escape existing '%' so psycopg2 doesn't treat LIKE wildcards as format codes
+    s = s.replace("%", "%%")
+    # Now convert SQLite '?' placeholders to psycopg2 '%s'
     s = s.replace("?", "%s")
     s = s.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY")
     if "INSERT OR IGNORE" in s:
