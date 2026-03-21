@@ -725,9 +725,14 @@ def init_db() -> None:
         # Viewer tracking — real human connection count
         db.execute("""
             CREATE TABLE IF NOT EXISTS viewers (
-                id         INTEGER PRIMARY KEY AUTOINCREMENT,
-                identifier TEXT    NOT NULL UNIQUE,
-                last_seen  TEXT    NOT NULL
+                id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+                identifier         TEXT    NOT NULL UNIQUE,
+                last_seen          TEXT    NOT NULL,
+                current_streak     INTEGER DEFAULT 0,
+                last_visit_date    TEXT,
+                last_rewarded_date TEXT,
+                cpl_balance        INTEGER DEFAULT 0,
+                display_name       TEXT
             )
         """)
 
