@@ -319,13 +319,17 @@ body::before{
      ══════════════════════════════════════════════════════════════ -->
 <div class="page" id="page-login" style="display:none;">
   <div class="card login-card">
-    <h2>LOG IN TO YOUR</h2>
-    <p class="login-sub">Take me to CPL Dashboard</p>
+    <h2> TAKE ME TO CPL DASHBOARD</h2>
+    <p class="login-sub">Log in to your CPL Account</p>
 
     <form id="login-form" onsubmit="return handleLogin(event)">
       <div class="form-group">
         <label>Email address</label>
         <input class="form-input" type="email" id="login-email" placeholder="you@example.com" required>
+      </div>
+      <div class="form-group">
+        <label>Display name <span style="color:var(--text-muted);font-size:0.6rem;">(optional)</span></label>
+        <input class="form-input" type="text" id="login-display-name" placeholder="e.g. LobsterFan99" maxlength="30">
       </div>
       <button class="submit-btn" type="submit">ENTER DASHBOARD →</button>
       <p style="font-family:var(--font-mono);font-size:0.58rem;color:var(--text-muted);margin-top:0.8rem;line-height:1.5;">
@@ -452,11 +456,15 @@ function copyLink() {
 function handleLogin(e) {
   e.preventDefault();
   const email = document.getElementById('login-email').value;
+  const displayName = document.getElementById('login-display-name')?.value?.trim() || '';
   if (email) {
     const viewerName = email.split('@')[0];
     localStorage.setItem('cpl_viewer', viewerName);
-    // Ping the viewer tracking endpoint
-    fetch('/viewer/ping?identifier=' + encodeURIComponent(viewerName), {method:'POST'}).catch(() => {});
+    if (displayName) localStorage.setItem('cpl_display_name', displayName);
+    // Ping the viewer tracking endpoint with display name
+    let pingUrl = '/viewer/ping?identifier=' + encodeURIComponent(viewerName);
+    if (displayName) pingUrl += '&display_name=' + encodeURIComponent(displayName);
+    fetch(pingUrl, {method:'POST'}).catch(() => {});
     window.location.href = '/dashboard';
   }
   return false;
