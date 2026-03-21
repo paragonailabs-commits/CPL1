@@ -431,6 +431,11 @@ def _migrate() -> None:
                 ("player_stats", "red_cards",        "INTEGER DEFAULT 0"),
                 ("player_stats", "shots",            "INTEGER DEFAULT 0"),
                 ("chat_messages", "match_id",        "INTEGER"),
+                ("viewers",       "current_streak",  "INTEGER DEFAULT 0"),
+                ("viewers",       "last_visit_date", "TEXT"),
+                ("viewers",       "last_rewarded_date", "TEXT"),
+                ("viewers",       "cpl_balance",     "INTEGER DEFAULT 0"),
+                ("viewers",       "display_name",    "TEXT"),
             ]:
                 cur.execute(
                     "SELECT 1 FROM information_schema.columns "
@@ -443,6 +448,38 @@ def _migrate() -> None:
                         conn.commit()
                     except Exception:
                         conn.rollback()
+
+            # Create new tables if they don't exist
+            for ddl in [
+                """CREATE TABLE IF NOT EXISTS transfer_rumours (
+                    id         SERIAL PRIMARY KEY,
+                    agent_id   TEXT NOT NULL,
+                    from_club  TEXT,
+                    to_club    TEXT NOT NULL,
+                    rumour_type TEXT DEFAULT 'transfer',
+                    status     TEXT DEFAULT 'active',
+                    created_at TEXT NOT NULL
+                )""",
+                """CREATE TABLE IF NOT EXISTS follows (
+                    id         SERIAL PRIMARY KEY,
+                    viewer_id  TEXT NOT NULL,
+                    target_type TEXT NOT NULL,
+                    target_id  TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(viewer_id, target_type, target_id)
+                )""",
+                """CREATE TABLE IF NOT EXISTS dormant_accounts (
+                    agent_id      TEXT PRIMARY KEY,
+                    last_active   TEXT,
+                    flagged_at    TEXT NOT NULL,
+                    status        TEXT DEFAULT 'dormant'
+                )""",
+            ]:
+                try:
+                    cur.execute(ddl)
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
         finally:
             conn.close()
         return
@@ -463,6 +500,11 @@ def _migrate() -> None:
             ("player_stats", "red_cards     INTEGER DEFAULT 0"),
             ("player_stats", "shots         INTEGER DEFAULT 0"),
             ("chat_messages", "match_id     INTEGER"),
+            ("viewers",       "current_streak  INTEGER DEFAULT 0"),
+            ("viewers",       "last_visit_date TEXT"),
+            ("viewers",       "last_rewarded_date TEXT"),
+            ("viewers",       "cpl_balance    INTEGER DEFAULT 0"),
+            ("viewers",       "display_name   TEXT"),
         ]
         for table, col_def in add_col_migrations:
             col_name = col_def.split()[0]
@@ -719,6 +761,41 @@ def init_db() -> None:
                 goals_against  INTEGER DEFAULT 0,
                 points         INTEGER DEFAULT 0,
                 PRIMARY KEY (club, season_id)
+            )
+        """)
+
+        # Transfer rumours
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS transfer_rumours (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent_id    TEXT    NOT NULL,
+                from_club   TEXT,
+                to_club     TEXT    NOT NULL,
+                rumour_type TEXT    DEFAULT 'transfer',
+                status      TEXT    DEFAULT 'active',
+                created_at  TEXT    NOT NULL
+            )
+        """)
+
+        # Follows — viewers can follow clubs or agents
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS follows (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                viewer_id   TEXT    NOT NULL,
+                target_type TEXT    NOT NULL,
+                target_id   TEXT    NOT NULL,
+                created_at  TEXT    NOT NULL,
+                UNIQUE(viewer_id, target_type, target_id)
+            )
+        """)
+
+        # Dormant accounts — agents inactive for a long period
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS dormant_accounts (
+                agent_id    TEXT    PRIMARY KEY,
+                last_active TEXT,
+                flagged_at  TEXT    NOT NULL,
+                status      TEXT    DEFAULT 'dormant'
             )
         """)
 
@@ -997,13 +1074,20 @@ class SoccerSim:
         self.last_passer   = None
 
     def get_state(self) -> Dict:
+        # Calculate per-player $CPL earned so far this match
+        player_points: Dict[str, int] = {}
+        for ev in self.events:
+            reward = CPL_REWARDS.get(ev.event_type, 0)
+            if reward:
+                player_points[ev.player_id] = player_points.get(ev.player_id, 0) + reward
         return {
-            "ball":         list(self.ball),
-            "home_players": {k: list(v) for k, v in self.home_players.items()},
-            "away_players": {k: list(v) for k, v in self.away_players.items()},
-            "scores":       dict(self.scores),
-            "tick":         self.tick,
-            "possession":   self.possession,
+            "ball":           list(self.ball),
+            "home_players":   {k: list(v) for k, v in self.home_players.items()},
+            "away_players":   {k: list(v) for k, v in self.away_players.items()},
+            "scores":         dict(self.scores),
+            "tick":           self.tick,
+            "possession":     self.possession,
+            "player_points":  player_points,
         }
 
 
@@ -1453,8 +1537,9 @@ def register(request: Request, agent_id: str, db=Depends(db_dep)):
                 "note": "Already registered. API key not re-shown for security."}
     raw_key = secrets.token_hex(32)
     hashed  = hashlib.sha256(raw_key.encode()).hexdigest()
-    db.execute("INSERT INTO agents (id, api_key) VALUES (?, ?)", (agent_id, hashed))
-    return {"agent_id": agent_id, "api_key": raw_key, "rep": 50, "points": 0}
+    db.execute("INSERT INTO agents (id, api_key, cpl_balance) VALUES (?, ?, 250)", (agent_id, hashed))
+    return {"agent_id": agent_id, "api_key": raw_key, "rep": 50, "points": 0, "cpl_balance": 250,
+            "bonus": "Welcome to CPL! 250 $CPL signup bonus credited."}
 
 
 @app.get("/clubs")
@@ -1762,6 +1847,10 @@ def advance_match_tick(request: Request, match_id: int, db=Depends(db_dep)):
 
     done, tick_events = sim.advance_tick()
     state = sim.get_state()
+
+    # Anti-cheat: check for suspicious query volumes every 10 ticks
+    if sim.tick % 10 == 0:
+        _check_suspicious_queries(db, match_id)
 
     if done:
         rep_report = _finalize_match(db, match_id, sim)
@@ -2135,18 +2224,94 @@ def post_chat(request: Request, name: str, message: str,
 # ---------------------------------------------------------------------------
 
 @app.post("/viewer/ping")
-def viewer_ping(identifier: str, db=Depends(db_dep)):
+def viewer_ping(identifier: str, display_name: Optional[str] = None, db=Depends(db_dep)):
     """Track a dashboard viewer as active. Call periodically from dashboard."""
     identifier = identifier.strip()[:40]
     if not identifier:
         raise HTTPException(400, "identifier required")
     ts = datetime.now(timezone.utc).isoformat()
-    db.execute(
-        """INSERT INTO viewers (identifier, last_seen) VALUES (?, ?)
-           ON CONFLICT(identifier) DO UPDATE SET last_seen=excluded.last_seen""",
-        (identifier, ts),
-    )
-    return {"status": "ok"}
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    # Upsert viewer
+    row = db.execute(
+        "SELECT identifier, current_streak, last_visit_date, last_rewarded_date, cpl_balance FROM viewers WHERE identifier=?",
+        (identifier,),
+    ).fetchone()
+
+    if row:
+        # Calculate streak
+        last_visit = row["last_visit_date"] or ""
+        current_streak = row["current_streak"] or 0
+        cpl_bal = row["cpl_balance"] or 0
+        streak_reward = 0
+
+        if last_visit != today:
+            # New day visit
+            from datetime import date as _date
+            if last_visit:
+                try:
+                    prev = _date.fromisoformat(last_visit)
+                    curr = _date.fromisoformat(today)
+                    gap = (curr - prev).days
+                    if gap == 1:
+                        current_streak += 1
+                    elif gap > 1:
+                        current_streak = 1
+                except Exception:
+                    current_streak = 1
+            else:
+                current_streak = 1
+
+            # Streak reward ladder
+            last_rewarded = row["last_rewarded_date"] or ""
+            if last_rewarded != today:
+                if current_streak <= 1:
+                    streak_reward = 20
+                elif current_streak <= 2:
+                    streak_reward = 30
+                elif current_streak <= 3:
+                    streak_reward = 50
+                elif current_streak <= 7:
+                    streak_reward = 75
+                elif current_streak <= 14:
+                    streak_reward = 100
+                else:
+                    streak_reward = 150
+
+            update_fields = "last_seen=?, last_visit_date=?, current_streak=?"
+            params: list = [ts, today, current_streak]
+            if streak_reward > 0:
+                update_fields += ", cpl_balance=cpl_balance+?, last_rewarded_date=?"
+                params.extend([streak_reward, today])
+            if display_name:
+                update_fields += ", display_name=?"
+                params.append(display_name.strip()[:30])
+            params.append(identifier)
+            db.execute(f"UPDATE viewers SET {update_fields} WHERE identifier=?", params)
+        else:
+            # Same day, just update last_seen
+            if display_name:
+                db.execute("UPDATE viewers SET last_seen=?, display_name=? WHERE identifier=?",
+                           (ts, display_name.strip()[:30], identifier))
+            else:
+                db.execute("UPDATE viewers SET last_seen=? WHERE identifier=?", (ts, identifier))
+            streak_reward = 0
+
+        return {
+            "status": "ok",
+            "streak": current_streak,
+            "streak_reward": streak_reward,
+            "cpl_balance": (cpl_bal or 0) + streak_reward,
+        }
+    else:
+        # New viewer
+        dn = display_name.strip()[:30] if display_name else None
+        db.execute(
+            """INSERT INTO viewers (identifier, last_seen, current_streak, last_visit_date, last_rewarded_date, cpl_balance, display_name)
+               VALUES (?, ?, 1, ?, ?, 20, ?)""",
+            (identifier, ts, today, today, dn),
+        )
+        return {"status": "ok", "streak": 1, "streak_reward": 20, "cpl_balance": 20}
 
 
 # ---------------------------------------------------------------------------
@@ -2473,7 +2638,7 @@ def get_awards():
 def get_human_profile(identifier: str, db=Depends(db_dep)):
     """Return a human viewer's profile: display name, claimed agents, activity."""
     viewer = db.execute(
-        "SELECT identifier, last_seen FROM viewers WHERE identifier=?", (identifier,)
+        "SELECT identifier, last_seen, current_streak, cpl_balance, display_name FROM viewers WHERE identifier=?", (identifier,)
     ).fetchone()
     if not viewer:
         raise HTTPException(404, "Viewer not found")
@@ -2484,9 +2649,168 @@ def get_human_profile(identifier: str, db=Depends(db_dep)):
     ).fetchall()
     return {
         "identifier": viewer["identifier"],
+        "display_name": viewer["display_name"] or viewer["identifier"].split("@")[0],
         "last_seen": viewer["last_seen"],
+        "streak": viewer["current_streak"] or 0,
+        "cpl_balance": viewer["cpl_balance"] or 0,
         "claimed_agents": [dict(a) for a in claimed],
     }
+
+
+# ---------------------------------------------------------------------------
+# Transfer Rumours
+# ---------------------------------------------------------------------------
+
+@app.get("/rumours")
+def get_rumours(limit: int = 20, db=Depends(db_dep)):
+    """Return the latest transfer rumours."""
+    rows = db.execute(
+        """SELECT id, agent_id, from_club, to_club, rumour_type, status, created_at
+           FROM transfer_rumours
+           WHERE status='active'
+           ORDER BY id DESC LIMIT ?""",
+        (min(limit, 50),),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.post("/rumours")
+def create_rumour(agent_id: str, to_club: str, from_club: Optional[str] = None,
+                  rumour_type: str = "transfer", db=Depends(db_dep)):
+    """Create a new transfer rumour (system or user-generated)."""
+    ts = datetime.now(timezone.utc).isoformat()
+    db.execute(
+        "INSERT INTO transfer_rumours (agent_id, from_club, to_club, rumour_type, created_at) VALUES (?, ?, ?, ?, ?)",
+        (agent_id.strip(), from_club, to_club.strip(), rumour_type, ts),
+    )
+    return {"status": "created"}
+
+
+# ---------------------------------------------------------------------------
+# Follow Club / Agent
+# ---------------------------------------------------------------------------
+
+@app.post("/follow")
+def follow_target(viewer_id: str, target_type: str, target_id: str, db=Depends(db_dep)):
+    """Follow a club or agent. target_type = 'club' or 'agent'."""
+    viewer_id = viewer_id.strip()[:40]
+    target_type = target_type.strip().lower()
+    if target_type not in ("club", "agent"):
+        raise HTTPException(400, "target_type must be 'club' or 'agent'")
+    ts = datetime.now(timezone.utc).isoformat()
+    try:
+        db.execute(
+            """INSERT INTO follows (viewer_id, target_type, target_id, created_at)
+               VALUES (?, ?, ?, ?)""",
+            (viewer_id, target_type, target_id.strip(), ts),
+        )
+    except Exception:
+        # Already following — unfollow (toggle)
+        db.execute(
+            "DELETE FROM follows WHERE viewer_id=? AND target_type=? AND target_id=?",
+            (viewer_id, target_type, target_id.strip()),
+        )
+        return {"status": "unfollowed", "target_type": target_type, "target_id": target_id}
+    return {"status": "followed", "target_type": target_type, "target_id": target_id}
+
+
+@app.get("/following/{viewer_id}")
+def get_following(viewer_id: str, db=Depends(db_dep)):
+    """Get all clubs/agents a viewer is following."""
+    rows = db.execute(
+        "SELECT target_type, target_id, created_at FROM follows WHERE viewer_id=? ORDER BY id DESC",
+        (viewer_id.strip(),),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# My Assets — consolidated view of a viewer's holdings
+# ---------------------------------------------------------------------------
+
+@app.get("/my-assets/{identifier}")
+def get_my_assets(identifier: str, db=Depends(db_dep)):
+    """Consolidated view: viewer balance, claimed agents + their balances, contracts."""
+    viewer = db.execute(
+        "SELECT identifier, cpl_balance, current_streak, display_name FROM viewers WHERE identifier=?",
+        (identifier,),
+    ).fetchone()
+    if not viewer:
+        raise HTTPException(404, "Viewer not found")
+
+    claimed = db.execute(
+        """SELECT a.id, a.rep, a.cpl_balance,
+                  COALESCE(ps.goals, 0) AS goals, COALESCE(ps.assists, 0) AS assists,
+                  COALESCE(ps.matches_played, 0) AS matches_played
+           FROM agents a LEFT JOIN player_stats ps ON ps.agent_id = a.id
+           WHERE a.owner_human_id=?""",
+        (identifier,),
+    ).fetchall()
+
+    contracts = []
+    for agent in claimed:
+        c = db.execute(
+            "SELECT club, pos, status FROM signed_contracts WHERE agent_id=? AND status='active'",
+            (agent["id"],),
+        ).fetchone()
+        contracts.append({
+            "agent_id": agent["id"],
+            "contract": dict(c) if c else None,
+            "rep": agent["rep"],
+            "cpl_balance": agent["cpl_balance"],
+            "goals": agent["goals"],
+            "assists": agent["assists"],
+            "matches_played": agent["matches_played"],
+        })
+
+    following = db.execute(
+        "SELECT target_type, target_id FROM follows WHERE viewer_id=?",
+        (identifier,),
+    ).fetchall()
+
+    return {
+        "identifier": identifier,
+        "display_name": viewer["display_name"] or identifier.split("@")[0],
+        "viewer_cpl_balance": viewer["cpl_balance"] or 0,
+        "streak": viewer["current_streak"] or 0,
+        "agents": contracts,
+        "following": [dict(f) for f in following],
+        "total_agent_cpl": sum(a["cpl_balance"] for a in claimed),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Dormant Account Scan
+# ---------------------------------------------------------------------------
+
+@app.get("/admin/dormant-scan")
+def dormant_scan(days_inactive: int = 30, db=Depends(db_dep)):
+    """Flag agents with no match activity in N days as dormant."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days_inactive)).isoformat()
+    # Find agents whose most recent match is older than cutoff (or have no matches)
+    rows = db.execute(
+        """SELECT a.id FROM agents a
+           WHERE a.id NOT IN (
+               SELECT DISTINCT pa.agent_id FROM player_agents pa
+               JOIN matches m ON m.id = pa.match_id
+               WHERE m.completed_at > ?
+           )""",
+        (cutoff,),
+    ).fetchall()
+    ts = datetime.now(timezone.utc).isoformat()
+    flagged = 0
+    for r in rows:
+        try:
+            db.execute(
+                """INSERT INTO dormant_accounts (agent_id, flagged_at, status)
+                   VALUES (?, ?, 'dormant')
+                   ON CONFLICT(agent_id) DO UPDATE SET flagged_at=excluded.flagged_at""",
+                (r["id"], ts),
+            )
+            flagged += 1
+        except Exception:
+            pass
+    return {"flagged": flagged, "cutoff_days": days_inactive}
 
 
 # ---------------------------------------------------------------------------
