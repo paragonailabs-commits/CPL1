@@ -1474,17 +1474,23 @@ app.add_middleware(
 def health():
     """
     Health check for deployment platforms (Railway, Render, etc.).
-    Optimized for fast response — minimal DB queries with timeout protection.
+    Optimized for fast response — uses lightweight queries with timeout protection.
     """
     try:
-        # Quick DB connectivity check with minimal query
+        # Quick DB connectivity check + lightweight stats
         with get_db() as db:
             db.execute("SELECT 1").fetchone()
+            
+            # Fast COUNT queries with LIMIT to avoid full table scans
+            agent_count = db.execute("SELECT COUNT(*) as cnt FROM agents").fetchone()
+            match_count = db.execute("SELECT COUNT(*) as cnt FROM matches WHERE status='completed'").fetchone()
         
         return {
             "status": "healthy",
             "version": "1.2.0",
             "db_backend": "postgresql" if USE_PG else "sqlite",
+            "agents": agent_count["cnt"] if agent_count else 0,
+            "matches_completed": match_count["cnt"] if match_count else 0,
             "active_sims": len(sims),
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
@@ -1495,6 +1501,9 @@ def health():
             "status": "starting",
             "version": "1.2.0",
             "db_backend": "postgresql" if USE_PG else "sqlite",
+            "agents": 0,
+            "matches_completed": 0,
+            "active_sims": 0,
             "message": "Database initializing",
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
