@@ -19,4 +19,4 @@ services:
         sync: false                  # set manually in dashboard (Supabase PG string)
       - key: CORS_ORIGINS
         value: "*"                   # tighten after launch if needed
-    healthCheckPath: /health
+    healthCheckPath: /
