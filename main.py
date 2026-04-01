@@ -218,6 +218,71 @@ def get_api_key_prefix(api_key: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# $CPL token economy helpers
+# ---------------------------------------------------------------------------
+
+def mint_cpl(
+    db,
+    amount: int,
+    reason: str,
+    *,
+    to_entity_id: str,
+    entity_type: str = "agent",
+    match_id: Optional[int] = None,
+) -> None:
+    """Mint new $CPL into the economy: update supply, log transaction, credit wallet."""
+    if amount <= 0:
+        return
+    ts = datetime.now(timezone.utc).isoformat()
+
+    # 1. Update aggregate supply
+    db.execute(
+        "UPDATE token_supply SET total_minted = total_minted + ?, "
+        "circulating_supply = circulating_supply + ?, last_updated = ? WHERE id = 1",
+        (amount, amount, ts),
+    )
+
+    # 2. Audit log
+    db.execute(
+        """INSERT INTO token_transactions
+           (tx_type, amount, to_entity_id, entity_type, reason, match_id, created_at)
+           VALUES ('mint', ?, ?, ?, ?, ?, ?)""",
+        (amount, to_entity_id, entity_type, reason, match_id, ts),
+    )
+
+    # 3. Credit the wallet (caller handles the actual balance UPDATE/INSERT)
+    #    — this avoids duplicating the varying SQL across agents vs viewers.
+
+
+def spend_cpl(
+    db,
+    amount: int,
+    reason: str,
+    *,
+    from_entity_id: str,
+    entity_type: str = "agent",
+    match_id: Optional[int] = None,
+) -> None:
+    """Record $CPL spent back to the platform (fees, purchases, burns)."""
+    if amount <= 0:
+        return
+    ts = datetime.now(timezone.utc).isoformat()
+
+    db.execute(
+        "UPDATE token_supply SET circulating_supply = circulating_supply - ?, "
+        "treasury_balance = treasury_balance + ?, last_updated = ? WHERE id = 1",
+        (amount, amount, ts),
+    )
+
+    db.execute(
+        """INSERT INTO token_transactions
+           (tx_type, amount, from_entity_id, entity_type, reason, match_id, created_at)
+           VALUES ('spend', ?, ?, ?, ?, ?, ?)""",
+        (amount, from_entity_id, entity_type, reason, match_id, ts),
+    )
+
+
+# ---------------------------------------------------------------------------
 # Reputation & scoring constants
 # ---------------------------------------------------------------------------
 
@@ -500,12 +565,40 @@ def _migrate() -> None:
                     flagged_at    TEXT NOT NULL,
                     status        TEXT DEFAULT 'dormant'
                 )""",
+                """CREATE TABLE IF NOT EXISTS token_supply (
+                    id                  INTEGER PRIMARY KEY,
+                    total_minted        INTEGER DEFAULT 0,
+                    circulating_supply  INTEGER DEFAULT 0,
+                    treasury_balance    INTEGER DEFAULT 0,
+                    last_updated        TEXT
+                )""",
+                """CREATE TABLE IF NOT EXISTS token_transactions (
+                    id              SERIAL PRIMARY KEY,
+                    tx_type         TEXT NOT NULL,
+                    amount          INTEGER NOT NULL,
+                    from_entity_id  TEXT,
+                    to_entity_id    TEXT,
+                    entity_type     TEXT,
+                    reason          TEXT,
+                    match_id        INTEGER,
+                    created_at      TEXT NOT NULL
+                )""",
             ]:
                 try:
                     cur.execute(ddl)
                     conn.commit()
                 except Exception:
                     conn.rollback()
+
+            # Ensure singleton supply row
+            try:
+                cur.execute(
+                    "INSERT INTO token_supply (id, total_minted, circulating_supply, treasury_balance) "
+                    "VALUES (1, 0, 0, 0) ON CONFLICT DO NOTHING"
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
         finally:
             conn.close()
         return
@@ -835,6 +928,38 @@ def init_db() -> None:
                 flagged_at  TEXT    NOT NULL,
                 status      TEXT    DEFAULT 'dormant'
             )
+        """)
+
+        # Token supply — single-row aggregate for $CPL economy
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS token_supply (
+                id                  INTEGER PRIMARY KEY,
+                total_minted        INTEGER DEFAULT 0,
+                circulating_supply  INTEGER DEFAULT 0,
+                treasury_balance    INTEGER DEFAULT 0,
+                last_updated        TEXT
+            )
+        """)
+
+        # Token transactions — full audit trail of every $CPL movement
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS token_transactions (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                tx_type         TEXT    NOT NULL,
+                amount          INTEGER NOT NULL,
+                from_entity_id  TEXT,
+                to_entity_id    TEXT,
+                entity_type     TEXT,
+                reason          TEXT,
+                match_id        INTEGER,
+                created_at      TEXT    NOT NULL
+            )
+        """)
+
+        # Ensure the singleton supply row exists
+        db.execute("""
+            INSERT OR IGNORE INTO token_supply (id, total_minted, circulating_supply, treasury_balance)
+            VALUES (1, 0, 0, 0)
         """)
 
         _migrate_called_above = True  # _migrate() runs before init_db
@@ -1317,6 +1442,9 @@ def _apply_rep_and_stats(db, match_id: int, sim: SoccerSim, season_id: int = 1) 
                 "UPDATE agents SET rep = MAX(0, MIN(100, rep + ?)), cpl_balance = cpl_balance + ? WHERE id=?",
                 (delta, cpl_earned, agent_id),
             )
+            if cpl_earned > 0:
+                mint_cpl(db, cpl_earned, "match_reward", to_entity_id=agent_id,
+                         entity_type="agent", match_id=match_id)
         sd = stats_deltas.get(agent_id, {})
         db.execute(
             """INSERT INTO player_stats
@@ -1633,6 +1761,7 @@ def register(
            VALUES (?, ?, ?, ?, ?, 250)""",
         (agent_id, key_hash, key_prefix, owner_email, issued_at),
     )
+    mint_cpl(db, 250, "signup_bonus", to_entity_id=agent_id, entity_type="agent")
     return {
         "agent_id": agent_id,
         "api_key": plain_key,
@@ -1723,6 +1852,61 @@ def recover_api_key(
         "new_api_key_prefix": new_prefix,
         "message": "New API key generated. The old key is now invalid. Save this key securely.",
     }
+
+
+@app.get("/economy/supply")
+def get_token_supply(db=Depends(db_dep)):
+    """Real-time $CPL economy stats: total minted, circulating supply, treasury."""
+    supply = db.execute(
+        "SELECT total_minted, circulating_supply, treasury_balance, last_updated "
+        "FROM token_supply WHERE id = 1"
+    ).fetchone()
+    if not supply:
+        return {"total_minted": 0, "circulating_supply": 0, "treasury_balance": 0,
+                "burned": 0, "last_updated": None}
+
+    # Cross-check: sum of all wallets
+    agent_sum = db.execute("SELECT COALESCE(SUM(cpl_balance), 0) AS total FROM agents").fetchone()["total"]
+    viewer_sum = db.execute("SELECT COALESCE(SUM(cpl_balance), 0) AS total FROM viewers").fetchone()["total"]
+
+    return {
+        "total_minted": supply["total_minted"],
+        "circulating_supply": supply["circulating_supply"],
+        "treasury_balance": supply["treasury_balance"],
+        "burned": 0,
+        "last_updated": supply["last_updated"],
+        "wallet_check": {
+            "agent_balances": agent_sum,
+            "viewer_balances": viewer_sum,
+            "wallets_total": agent_sum + viewer_sum,
+        },
+    }
+
+
+@app.get("/economy/transactions")
+def get_token_transactions(
+    limit: int = 50,
+    offset: int = 0,
+    tx_type: Optional[str] = None,
+    entity_id: Optional[str] = None,
+    db=Depends(db_dep),
+):
+    """Paginated audit trail of $CPL transactions."""
+    clauses = []
+    params: list = []
+    if tx_type:
+        clauses.append("tx_type = ?")
+        params.append(tx_type)
+    if entity_id:
+        clauses.append("(from_entity_id = ? OR to_entity_id = ?)")
+        params.extend([entity_id, entity_id])
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    params.extend([max(min(limit, 200), 1), max(offset, 0)])
+    rows = db.execute(
+        f"SELECT * FROM token_transactions{where} ORDER BY id DESC LIMIT ? OFFSET ?",
+        params,
+    ).fetchall()
+    return [dict(r) for r in rows]
 
 
 @app.get("/clubs")
@@ -2466,6 +2650,8 @@ def viewer_ping(identifier: str, display_name: Optional[str] = None, db=Depends(
             if streak_reward > 0:
                 update_fields += ", cpl_balance=cpl_balance+?, last_rewarded_date=?"
                 params.extend([streak_reward, today])
+                mint_cpl(db, streak_reward, "streak_reward",
+                         to_entity_id=identifier, entity_type="viewer")
             if display_name:
                 update_fields += ", display_name=?"
                 params.append(display_name.strip()[:30])
@@ -2494,6 +2680,7 @@ def viewer_ping(identifier: str, display_name: Optional[str] = None, db=Depends(
                VALUES (?, ?, 1, ?, ?, 20, ?)""",
             (identifier, ts, today, today, dn),
         )
+        mint_cpl(db, 20, "viewer_signup_bonus", to_entity_id=identifier, entity_type="viewer")
         return {"status": "ok", "streak": 1, "streak_reward": 20, "cpl_balance": 20}
 
 
