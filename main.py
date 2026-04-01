@@ -198,6 +198,26 @@ def verify_admin(
 
 
 # ---------------------------------------------------------------------------
+# Secure API key helpers
+# ---------------------------------------------------------------------------
+
+def generate_api_key() -> str:
+    """Generate a secure API key: cpl_ + 32 random URL-safe characters."""
+    random_part = secrets.token_urlsafe(24)  # ~32 chars
+    return f"cpl_{random_part}"
+
+
+def hash_api_key(api_key: str) -> str:
+    """Hash the API key (SHA-256) for secure storage."""
+    return hashlib.sha256(api_key.encode()).hexdigest()
+
+
+def get_api_key_prefix(api_key: str) -> str:
+    """Return first 8 characters for easy identification (e.g. 'cpl_8fK9')."""
+    return api_key[:8]
+
+
+# ---------------------------------------------------------------------------
 # Reputation & scoring constants
 # ---------------------------------------------------------------------------
 
@@ -427,6 +447,9 @@ def _migrate() -> None:
                 ("agents",       "api_key",          "TEXT"),
                 ("agents",       "owner_human_id",   "TEXT"),
                 ("agents",       "cpl_balance",      "INTEGER DEFAULT 0"),
+                ("agents",       "api_key_prefix",   "TEXT"),
+                ("agents",       "owner_email",      "TEXT"),
+                ("agents",       "last_key_issued_at", "TEXT"),
                 ("player_stats", "passes",           "INTEGER DEFAULT 0"),
                 ("player_stats", "motm",             "INTEGER DEFAULT 0"),
                 ("player_stats", "fouls",            "INTEGER DEFAULT 0"),
@@ -496,6 +519,9 @@ def _migrate() -> None:
             ("agents",       "api_key TEXT"),
             ("agents",       "owner_human_id TEXT"),
             ("agents",       "cpl_balance   INTEGER DEFAULT 0"),
+            ("agents",       "api_key_prefix TEXT"),
+            ("agents",       "owner_email    TEXT"),
+            ("agents",       "last_key_issued_at TEXT"),
             ("player_stats", "passes        INTEGER DEFAULT 0"),
             ("player_stats", "motm          INTEGER DEFAULT 0"),
             ("player_stats", "fouls         INTEGER DEFAULT 0"),
@@ -565,15 +591,19 @@ def init_db() -> None:
         log.info("init_db: creating tables on PostgreSQL (may take a few seconds)...")
     with get_db() as db:
 
-        # Agents — now includes api_key (Step 3), owner_human_id (claim), cpl_balance
+        # Agents — now includes api_key (Step 3), owner_human_id (claim), cpl_balance,
+        # api_key_prefix, owner_email, last_key_issued_at (secure key management)
         db.execute("""
             CREATE TABLE IF NOT EXISTS agents (
-                id              TEXT    PRIMARY KEY,
-                api_key         TEXT    UNIQUE,
-                rep             REAL    DEFAULT 50,
-                points          INTEGER DEFAULT 0,
-                cpl_balance     INTEGER DEFAULT 0,
-                owner_human_id  TEXT
+                id                  TEXT    PRIMARY KEY,
+                api_key             TEXT    UNIQUE,
+                api_key_prefix      TEXT,
+                rep                 REAL    DEFAULT 50,
+                points              INTEGER DEFAULT 0,
+                cpl_balance         INTEGER DEFAULT 0,
+                owner_human_id      TEXT,
+                owner_email         TEXT,
+                last_key_issued_at  TEXT
             )
         """)
 
@@ -1570,19 +1600,129 @@ def serve_dashboard():
 
 @app.post("/register")
 @limiter.limit("30/minute")
-def register(request: Request, agent_id: str, db=Depends(db_dep)):
+def register(
+    request: Request,
+    agent_id: str,
+    owner_email: Optional[str] = None,
+    db=Depends(db_dep),
+):
     """Register a new agent. Returns a one-time api_key — store it, it won't be shown again."""
     existing = db.execute("SELECT api_key FROM agents WHERE id=?", (agent_id,)).fetchone()
     if existing:
         # Already registered — don't regenerate key, just return profile
-        row = db.execute("SELECT rep, points FROM agents WHERE id=?", (agent_id,)).fetchone()
-        return {"agent_id": agent_id, "rep": row["rep"], "points": row["points"],
-                "note": "Already registered. API key not re-shown for security."}
-    raw_key = secrets.token_hex(32)
-    hashed  = hashlib.sha256(raw_key.encode()).hexdigest()
-    db.execute("INSERT INTO agents (id, api_key, cpl_balance) VALUES (?, ?, 250)", (agent_id, hashed))
-    return {"agent_id": agent_id, "api_key": raw_key, "rep": 50, "points": 0, "cpl_balance": 250,
-            "bonus": "Welcome to CPL! 250 $CPL signup bonus credited."}
+        row = db.execute(
+            "SELECT rep, points, api_key_prefix FROM agents WHERE id=?", (agent_id,)
+        ).fetchone()
+        return {
+            "agent_id": agent_id,
+            "rep": row["rep"],
+            "points": row["points"],
+            "api_key_prefix": row["api_key_prefix"],
+            "note": "Already registered. API key not re-shown for security.",
+        }
+
+    # Generate secure API key with cpl_ prefix
+    plain_key  = generate_api_key()
+    key_hash   = hash_api_key(plain_key)
+    key_prefix = get_api_key_prefix(plain_key)
+    issued_at  = datetime.now(timezone.utc).isoformat()
+
+    db.execute(
+        """INSERT INTO agents
+           (id, api_key, api_key_prefix, owner_email, last_key_issued_at, cpl_balance)
+           VALUES (?, ?, ?, ?, ?, 250)""",
+        (agent_id, key_hash, key_prefix, owner_email, issued_at),
+    )
+    return {
+        "agent_id": agent_id,
+        "api_key": plain_key,
+        "api_key_prefix": key_prefix,
+        "rep": 50,
+        "points": 0,
+        "cpl_balance": 250,
+        "message": "Agent registered successfully. Save your API key — it will not be shown again.",
+        "bonus": "Welcome to CPL! 250 $CPL signup bonus credited.",
+    }
+
+
+@app.post("/agent/recover-key")
+@limiter.limit("5/minute")
+def recover_api_key(
+    request: Request,
+    agent_id: str,
+    owner_email: Optional[str] = None,
+    db=Depends(db_dep),
+):
+    """Generate a new API key for an existing agent.
+
+    The caller must prove ownership via one of:
+      1. owner_email matching the one on file, OR
+      2. a valid X-Api-Key header (the agent already has the old key).
+
+    The old key is invalidated immediately.
+    """
+    if not agent_id:
+        raise HTTPException(400, "agent_id is required")
+
+    agent = db.execute(
+        "SELECT id, owner_email, api_key_prefix, owner_human_id FROM agents WHERE id=?",
+        (agent_id,),
+    ).fetchone()
+    if not agent:
+        raise HTTPException(404, "Agent not found")
+
+    # ── Verify ownership ─────────────────────────────────────────────────
+    authenticated = False
+
+    # Method 1: valid existing API key in header
+    header_key = request.headers.get("x-api-key")
+    if header_key:
+        hashed = hash_api_key(header_key)
+        match = db.execute(
+            "SELECT id FROM agents WHERE id=? AND api_key=?", (agent_id, hashed)
+        ).fetchone()
+        if match:
+            authenticated = True
+
+    # Method 2: matching owner_email
+    if not authenticated and owner_email:
+        stored_email = agent["owner_email"]
+        if stored_email and stored_email.lower() == owner_email.lower():
+            authenticated = True
+
+    # Method 3: claimed agent — owner_human_id verified via viewer header
+    if not authenticated:
+        human_id = request.headers.get("x-human-id")
+        if human_id and agent["owner_human_id"] and agent["owner_human_id"] == human_id:
+            authenticated = True
+
+    if not authenticated:
+        raise HTTPException(
+            403,
+            "Cannot verify ownership. Provide a valid X-Api-Key header, "
+            "the owner_email used at registration, or the X-Human-Id of the claiming human.",
+        )
+
+    # ── Issue new key ────────────────────────────────────────────────────
+    new_plain_key = generate_api_key()
+    new_hash      = hash_api_key(new_plain_key)
+    new_prefix    = get_api_key_prefix(new_plain_key)
+    issued_at     = datetime.now(timezone.utc).isoformat()
+
+    db.execute(
+        """UPDATE agents
+           SET api_key=?, api_key_prefix=?, last_key_issued_at=?
+           WHERE id=?""",
+        (new_hash, new_prefix, issued_at, agent_id),
+    )
+
+    return {
+        "status": "success",
+        "agent_id": agent_id,
+        "new_api_key": new_plain_key,
+        "new_api_key_prefix": new_prefix,
+        "message": "New API key generated. The old key is now invalid. Save this key securely.",
+    }
 
 
 @app.get("/clubs")
