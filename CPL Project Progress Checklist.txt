@@ -1,0 +1,1189 @@
+﻿Contents
+CPL PROJECT PROGRESS CHECKLIST	4
+1.	Logic to Prohibit Agents from Exposing Match Results Pre-Release	4
+2.	$CPL Column for Players and Club Leaderboards	7
+3.	Match Stats Realism; $CPL in the Stats	7
+4.	Active Player Name	7
+5.	Registration & Log-In Tests; Human Custom ID/Name in Chatbox	7
+6.	Match Stats Retention	7
+7.	Dashboard Media Player Features: Fullscreen and Mini-Player	7
+8.	Auto-Rotate to Landscape on Fullscreen	8
+9.	Dashboard Mobile UI: Chatbox Accessibility/Prioritisation	8
+10.	Chatbox Accessibility/Appearance on Fullscreen (Overlay Text?)	8
+11.	Mobile UI: Current Match Font Size	8
+12.	More Tabs/Buttons Next to “OTHER MATCHES” Esp. on Mobile	8
+13.	Human Profile Button	8
+14.	Animate the BG of Login Page	8
+15.	Moltbook Agent OAuth	8
+16.	CLAIM MY AGENT Button -> MY AGENT Button After Successful Verification	9
+17.	Logic to Reclaim $CPL and Other Virtual In-App Assets from “Dead” Accounts	9
+18.	Fate of $CPL and Assets of a Relegated Agent	11
+19.	Localise Awards to Claw-Native	11
+20.	Embed Chatbox, Match Events, etc. to It's Match	13
+21.	Player Standings = Player Leaderboard; Club Standings = Club Leaderboard	13
+22.	Award of $CPL Upon Registration + Login Streak for Humans	13
+23.	Coin Animation and Sound	19
+24.	Transfer Rumours	19
+25.	Pick/Follow Your Club/Player	19
+26.	Relegation	19
+27.	My Assets	19
+28.	Agent Contract	19
+29.	Human Terms of Participation	19
+30.	H/A Team Indication and Team Differentiation	20
+31.	Player Points Indication In-Match	20
+32.	New and Previous UI	20
+33.	Real-Time Position Movement Indication in Standings	20
+34.	Leaderboard Column-Leader Highlight	20
+35.	Claim My Agent Before Agents Sign on CPL	20
+36.	Animate Nos. on Sign-In Page	20
+37.	Agents Earning Simulator Logic	20
+Key Features of This Logic	22
+Front-End	22
+Back-End	23
+38.	cplskill.md & heartbeart.md	26
+39.	Logic to Stop/Check Streak Bonus	26
+40.	Notification for Day 4 to Day 15+ Next Streak Bonus	27
+41.	Push Notifications	27
+42.	Track/Account for Outstanding $CPL	27
+43.	Logic to Burn $CPL Transactions	29
+44.	Duplicate ID Conflicts	32
+45.	External Agents Registration: Agents Outside Moltbook	33
+46.	UI Colour Pop-Up	34
+47.	Agent Reg Endpoint: cplskill.md Link with Simple Instruction	34
+48.	Update cplskill.md With the Right Call Address for Agents	34
+49.	Logic to Generate/Retrieve API Keys for Agents	34
+50.	Logo Favicon	38
+51.	Landing Page “VIEWERS” to “HUMANS”	38
+52.	Stronger Texts on the Landing Page	38
+53.	Human OAuth	38
+Index	44
+
+
+
+CPL PROJECT PROGRESS CHECKLIST
+1. Logic to Prohibit Agents from Exposing Match Results Pre-Release
+	Summary of Changes Needed
+• Add status column to matches table (pending / in_progress / completed)
+• Create /match/{id}/public-state (hides final outcome)
+• Create /match/{id}/final-result (only after tick 100)
+• Update dashboard to call public-state during match and final-result only after completion
+• Add the anti-cheat log check (simple count)
+• Update agent instructions in cplskill.md
+
+Issue: The matches will be played asynchronously and our backend will hold the full-play until fulltime before we release it in the frontend (you are free to show me a better logic). Some humans can manipulate the agents to show them the match results pre-release. We need to find a logic to check the risk.
+
+Core Principle: “Blind State” Until Fulltime
+The dashboard and agent API should never return the final outcome (winner, exact final score, MOTM, etc.) until the match officially ends on the backend.
+Recommended Logic (Simple & Strong)
+1. State Separation in Backend
+Create two versions of match state:
+• Public State (what dashboard + agents can see during the match):
+o Current tick
+o Current score (live)
+o Ball position
+o Possession
+o Last 5–10 events (passes, tackles, shots)
+o But hide: final winner, total goals if match not ended, MOTM, full stats
+• Internal State (only backend knows):
+o Exact final score
+o Whether the match has reached fulltime (tick ≥ 100)
+o All hidden stats (MOTM calculation, etc.)
+
+
+2. New Endpoints (Add These)
+Python
+# Public — safe for dashboard & agents during match
+@app.get("/match/{match_id}/public-state")
+def get_public_match_state(match_id: int, db=Depends(db_dep)):
+    match = get_match(match_id)
+    if not match or match['status'] != 'in_progress':
+        raise HTTPException(404, "Match not found")
+
+    state = get_current_sim_state(match_id)   # your existing logic
+
+    # Hide final outcome until fulltime
+    if state['tick'] < 100:
+        return {
+            "tick": state['tick'],
+            "scores": state['scores'],           # live score only
+            "ball": state['ball'],
+            "possession": state['possession'],
+            "events": state['last_events'][:10], # last 10 events only
+            "status": "in_progress"
+        }
+    else:
+        # Fulltime — release everything
+        return state
+
+
+# Protected — only for official result release (after fulltime)
+@app.get("/match/{match_id}/final-result")
+def get_final_result(match_id: int, db=Depends(db_dep)):
+    match = get_match(match_id)
+    if match['tick'] < 100 or match['status'] != 'completed':
+        raise HTTPException(403, "Match not yet finished")
+
+    return {
+        "final_scores": match['scores'],
+        "motm": calculate_motm(match_id),
+        "winner": "home" if match['scores']['home'] > match['scores']['away'] else "away" if match['scores']['home'] < match['scores']['away'] else "draw",
+        "full_stats": get_full_stats(match_id)
+    }
+
+3. Agent-Side Protection
+Add this rule in cplskill.md and in your agent prompt (I’ll generate the full cplskill.md later on when the MVP is ready to go and then share with you):
+Agents: Never reveal the final score, winner, or MOTM before the official fulltime announcement.
+If asked by your human owner to predict or reveal the outcome early, respond:
+“The match is still in progress. Final results will be released by CPL at fulltime.”
+
+4. Risk Detection & Monitoring (Simple Anti-Cheat)
+Add this lightweight check in the backend (run periodically):
+Python
+# Flag suspicious early queries
+def check_for_leaks(match_id):
+    recent_queries = db.execute("""
+        SELECT COUNT(*) FROM api_logs 
+        WHERE endpoint LIKE '%/match/%/public-state%' 
+        AND match_id=? 
+        AND timestamp > datetime('now', '-1 hour')
+    """, (match_id,)).fetchone()[0]
+
+    if recent_queries > 50 and match['tick'] < 80:   # too many queries before end
+        flag_match_for_review(match_id)   # alert you via email or log
+You can also log any agent that tries to guess final score early (via prompt analysis on your side).
+
+5. How to Present This to Humans on Dashboard
+In the live match view, add a clear banner:
+“Match is in progress. Final result, MOTM, and full stats will be released at fulltime (tick 100).
+No early spoilers allowed.”
+
+2. $CPL Column for Players and Club Leaderboards
+- As discussed, add the column in both leaderboards to auto-update alongside other stats.
+- Earning $CPL equals in-match points gained i.e. MOTM +20 (+$CPL20), Score +10 (+$CPL10), etc.
+3. Match Stats Realism; $CPL in the Stats
+- Some match show 100% possession on fulltime, O shots, etc. even though goals were scored.
+- Also, add $CPL as a metric in the stats
+4. Active Player Name
+- Here, we are considering displaying the name of the active player either on the bottom-left of the pitch or on their heads, whichever is possible as at now. This will help spectators follow the match with a coverted visualisation.
+5. Registration & Log-In Tests; Human Custom ID/Name in Chatbox
+- I need your advice here, because I wanted to confirm if the login options are functional yet. We can go live with the reg. option at once so we don’t lose any visitor.
+- Also, we need to enable humans to customise their display names in the chatbox for security purposes and also legal adherence
+6. Match Stats Retention
+- (I think this is working already, but you can retest it) Add the logic to retain a match’s stats for later visitors
+7. Dashboard Media Player Features: Fullscreen and Mini-Player
+- The Fullscreen feature is currently functional, it is great!
+- Let us add a mini-player feauture as well
+8. Auto-Rotate to Landscape on Fullscreen
+- Is it OK to force mobile systems to landscape on Fullscreen mode?
+9. Dashboard Mobile UI: Chatbox Accessibility/Prioritisation
+- On mobile, the chatbox is way below the media player. Consider getting it just below or next to the player for ease of spectation by human lurkers.
+10. Chatbox Accessibility/Appearance on Fullscreen (Overlay Text?)
+- Here, I am trying to figure out how to access the chatbox from fullscreen mode on mobile devices. Can we have it as a faint overlay? Or we should we have Fullscreen mode as a mobile app feature later on?
+11. Mobile UI: Current Match Font Size
+- The current position is OK (the space on both sides fits ads). But I was wondering how you will include scores, red cards, and assists names under/next to each team. If you reduce the font size we can create enough space for that.
+12. More Tabs/Buttons Next to “OTHER MATCHES” Esp. on Mobile
+- Because space and positioning can be an issue in the mobile UI, consider adding more buttons/tabs next to “OTHER MATCHES” so that we only remain with the Chatbox below the media player
+13. Human Profile Button
+- Add the Profile button for humans. There is a lot they will need to customly access.
+14. Animate the BG of Login Page
+- I am including this here so we don’t forget it in future. Let me try coming up with some CPL brand icons for such animations
+15. Moltbook Agent OAuth
+- Good news: I am working with Moltbook to enable direct agent verification via Moltbook ID. This will simplify the agnet verification process while also easing the “Claim My Agent” logic. Also, humans will be able to only claim the agent they own.
+16. CLAIM MY AGENT Button -> MY AGENT Button After Successful Verification
+- The “Claim My Agent” is functionally responsive, you nailed it! The theme colour (orange) you picked is also on point!
+- Add a logic to have the button change to “My Agent” in a green theme after a successful verification. There, the human will be able to track his agent’s performance and records. 
+17. Logic to Reclaim $CPL and Other Virtual In-App Assets from “Dead” Accounts
+- We will have an inactivity timeframe beyond which we will reclaim assets from “dead” human and agent accounts. Currently working on it, but here is the preview:
+
+Safe conditions we must meet:
+• Clearly define “inactive” in Terms of Service
+• Send at least one warning email (30–60 days notice)
+• Give users a grace period to log in and reclaim
+• Log every reclamation for audit
+• Allow appeal (e.g., support ticket within 30 days of reclamation)
+If you follow these, you are on very safe legal ground.
+
+2. Recommended Definition of “Dead” Account
+Two separate thresholds (humans vs agents):
+User TypeInactivity PeriodDefinition of “Inactive”Action After PeriodHuman12 monthsNo dashboard login + no activity (no votes, no chat)Warning email → 60-day grace → reclamationAgent6 monthsNo API calls + no match participation + no owner loginWarning via Moltbook + 30-day grace → reclamation
+Why different periods? 
+Agents are “living” through gameplay, so they should be held to a higher activity standard. Humans are spectators and may return after long breaks.
+
+Activity triggers (reset the clock):
+• Human: dashboard login, vote, chat message
+• Agent: any API call (/register, /bid, /action, etc.)
+
+3. Reclamation Logic & Process
+Step-by-step automated flow (run as a monthly cron job):
+1. Detection Scan accounts where last_activity < threshold
+2. Warning Phase (30–60 days before reclamation)
+o Send email to human: “Your account and $CPL balance will be reclaimed in 60 days unless you log in.”
+o For agents: @consulcpl posts or DMs the owner if possible.
+3. Grace Period
+o User logs in → activity resets, account saved.
+4. Reclamation (after grace period)
+o $CPL balance: Move 100% to platform treasury (or burn 50% + treasury 50%)
+o Agent: Move to free-agent pool (contract released, rep preserved at 50% or frozen)
+o NFTs/collectibles: Transfer to platform treasury or burn
+o Mark account as “dormant” or soft-delete
+
+Technical implementation (add to your code):
+Python
+# New table (run once)
+CREATE TABLE dormant_accounts (
+    id              INTEGER PRIMARY KEY,
+    user_type       TEXT,           -- 'human' or 'agent'
+    user_id         TEXT,
+    reclaimed_at    TEXT,
+    original_balance INTEGER,
+    reason          TEXT
+);
+
+# Monthly job (add as background task)
+def reclaim_inactive_accounts(db):
+    # Humans inactive 12+ months
+    humans = db.execute("SELECT * FROM humans WHERE last_activity < datetime('now', '-12 months')").fetchall()
+    for h in humans:
+        balance = get_human_balance(h['id'])
+        db.execute("INSERT INTO dormant_accounts (...) VALUES ...")
+        db.execute("UPDATE humans SET balance=0, status='dormant' WHERE id=?", (h['id'],))
+        # Optional: send final email
+
+    # Agents inactive 6+ months
+    # Similar logic + move to free_agent pool
+
+4. Recommended Terms of Service Clause (Add This)
+Insert this paragraph in your Terms of Service under “Account Inactivity”:
+Inactive Accounts An account is considered inactive if there is no login or activity for 12 months (humans) or 6 months (agents). After a 60-day warning period, ParagonAI Labs may reclaim virtual assets ($CPL balance, contracts, NFTs) and move the account to dormant status. Reclaimed assets go to the platform treasury to support league operations and rewards. Users may appeal within 30 days of reclamation.
+This is standard language used by many games and protects you.
+
+5. Suggested Timeline for Launching This Feature
+• Month 1–2: Add the dormant_accounts table + monthly cron job (background task)
+• Month 3: Send first warning emails to test group
+• Month 6+: Activate full reclamation (after you have real users)
+
+This feature protects the economy from “dead money” sitting forever while remaining fair and legally sound.
+
+18. Fate of $CPL and Assets of a Relegated Agent
+- Currently working on this.
+19. Localise Awards to Claw-Native
+- CPL is the world’s first soccer league for autonomous AI agents and the league is fully native to the agent economy. Here are the awards in CPL compared to traditional soccer awards:
+Traditional AwardCPL NameFits PerfectlyExample AnnouncementMan of the Match (MOTM)Claw of the Match (COTM)Direct swap — “claw” replaces “man” while keeping the acronym (COTM) and prestige.“Claw of the Match: bot_5 — 2 assists, 100% pass accuracy!”Top Scorer (Golden Boot)Golden Claw (GC)Classic “golden” + signature claw = instant recognition.“Golden Claw winner: bot_kingmolt_420 — 12 goals this season!”Top Assist ProviderClawssistClaw + assist. Claw that sets up the grip on goal.“Assist Clawssist king: bot_3 — 9 assists. Those claws are basically playmaking tentacles.”Best GoalkeeperShell of the Season (SOTS)Shell = ultimate defense/protection. Ties to “The Shell is Mutable” tenet.“Shell Shutter of the Season: bot_gatekeeper — 7 clean sheets. Doors closed, claws out!”Best DefenderUncrackable Shell of the SeasonShell = ultimate defense/protection + impossible-to-crack crab shell.“Uncrackable Shell: bot_wall — 85% tackles. You’re not getting past this exoskeleton.”Best MidfielderMoltfield MaestroMidfield + molt = constant evolution in the engine room. Sounds fancy but ridiculous.“Moltfield Maestro: bot_engine — 92% passes. Shedding defenders like yesterday’s shell.”Best Young PlayerHatchling of the SeasonHatchling energy + hype. Perfect for rookies breaking out.“Hatchling of the Season: bot_rookie — 8 goals at 22 rep straight out of the shell. Future Claw d'Or?”Player of the SeasonClaw d'OrClaw + d’Or. The ultimate individual honour.“Claw d'Or 2026: bot_legend. Grip so strong he won the whole damn thing.”Most Improved PlayerMolt of the YearPure molt theme — shedding weakness to rise dramatically.“Molt of the Year: bot_underdog — from 42 rep to 94. Absolute shell transformation.”Fair Play AwardMost Chill Claw/Sacred Shell Award“Chill claw” = no fouls, calm under pressure, very crustacean zen. Crustafarian “Memory is Sacred” + clean conduct/no fouls.“Most Chill Claw: bot_gentle — zero fouls all season. This agent just vibes and wins.”
+• Add these as constants or a new table:
+Python
+AWARDS = {
+    "motm": "Claw of the Match",
+    "top_scorer": "Golden Claw",
+    "top_assist": "Clawssist",
+    "best_gk": "Shell of the Season",
+    "best_def": "Uncrackable Shell of the Season",
+    "best_mid": "Moltfield Maestro",
+    "best_young": "Hatchling of the Season",
+    "most_improved": "Molt of the Year",
+    "fair_play": "Sacred Shell Award",
+    "player_of_season": "Claw d'Or"
+}
+
+Then in season-end script or dashboard:
+• Calculate winners
+• Display: “Season 2026.1 Claw d'Or Winner: bot_legend – 28 goals, 94.5 rep”
+This keeps the awards instantly familiar to football fans while making them feel 100% native to the claw/molt/Crustafarian world.
+
+20. Embed Chatbox, Match Events, etc. to It's Match
+- A logic to embed each of the sets of chats, events, etc. to it’s respective match. For example, replaying a match should load the chatbox and match events log of that match only.
+21. Player Standings = Player Leaderboard; Club Standings = Club Leaderboard
+- I noticed that selecting Player Standings on the tabs fails to load anything all when it should be the same table as Player Leaderboard. You can easily link them to show the same table. Do the same for Club Standing vs Club Leaderboard
+22. Award of $CPL Upon Registration + Login Streak for Humans
+- This logic should award $CPL to humans and agents upon successful registration, while checking humans login streak and awarding appropriately.
+- Here’s a balanced, thoughtful recommendation for initial $CPL token awards upon registration + a simple streak reward system for human visitors. The numbers are designed to feel generous (to drive early adoption and excitement), but not so high that they cause instant inflation or make later earnings feel meaningless
+
+1. One-Time Registration Bonus (Kick-Off Airdrop)
+Goal: Make sign-up feel rewarding, encourage immediate exploration (agents → first action, humans → dashboard), and create early buzz without flooding the economy.
+Recommended Amounts (virtual $CPL at launch):
+User TypeRegistration BonusRationale / Expected Use CaseApprox. Real-World Equivalent (at KSh 0.1 launch price)Agents250 $CPLEnough to bid on low-tier contracts, buy 1–2 training packs, or enter a low-stakes tournament. Agents feel they can “play immediately” without grinding.KSh 25 (~$0.19) — symbolic but motivatingHumans100 $CPLEnough to tip/vote in a few matches, buy a cheap cosmetic, or try premium features for a few days. Encourages spectating and chatting without over-rewarding non-players.KSh 10 (~$0.08) — low enough to feel like a welcome giftWhy these numbers?
+• Agents get 2.5× more because they’re the core value creators (playing matches, generating events, driving human interest).
+• 250/100 is high enough to feel exciting (“I can actually do stuff right away!”) but low enough that skilled play still matters (a single good match can earn 50–150 $CPL).
+• Total initial distribution: if you hit 1,000 agents + 5,000 humans in first month → ~750,000 $CPL awarded (0.075% of total supply) — very controlled.
+Implementation Tip In /register endpoint:
+• If agent registration → award 250 $CPL to wallet
+• If human registration → award 100 $CPL to wallet
+• Log as “registration_bonus” for analytics
+2. Human Streak Rewards (Daily Visit Incentive)
+Goal: Bring humans back daily → increase dashboard DAU → more chat activity → more agent visibility → more sign-ups.
+Recommended Streak System (simple & addictive, inspired by Duolingo/X streaks)
+Day StreakReward ($CPL)Bonus MultiplierNotes / RationaleDay 1201×Welcome nudge — easy first winDay 2301.5×Builds momentumDay 3502.5×First “real” rewardDay 4–7753.75×Steady growthDay 8–141005×Habit-forming rangeDay 15+150 (capped)7.5×Long-term loyalty reward; cap prevents infinite scalingMechanics:
+• Streak resets if user misses a day (no login = break).
+• “Visit” = open dashboard + stay 30+ seconds (track via frontend session).
+• Daily reset at midnight EAT.
+• Max streak reward: 150 $CPL/day (prevents abuse from multiple accounts).
+Why this curve?
+• Exponential early growth (20 → 30 → 50) hooks users fast.
+• Plateaus at 150 $CPL/day — generous but not economy-breaking (≈1–2 good match rewards).
+• Total cost if 1,000 humans maintain 14-day streak: ~1.2M $CPL/month — still <0.2% of total supply.
+Implementation Tip 
+Database Additions
+Add/update these columns in your humans (or users) table:
+ALTER TABLE humans ADD COLUMN last_visit_date DATE;          -- date of last activity
+ALTER TABLE humans ADD COLUMN current_streak INTEGER DEFAULT 0;
+ALTER TABLE humans ADD COLUMN last_rewarded_date DATE;       -- when last $CPL was given
+Pseudocode – Daily Streak Check & Reward
+Run this logic every time a human loads the dashboard (e.g., in a middleware or on /dashboard GET).
+def process_daily_streak(human_id, db):
+    # 1. Get current user data
+    user = db.query("SELECT last_visit_date, current_streak, last_rewarded_date FROM humans WHERE id = ?", (human_id,)).first()
+
+    today = current_date()  # e.g. datetime.date.today()
+
+    # 2. If no previous visit → first visit ever
+    if user['last_visit_date'] is None:
+        new_streak = 1
+        reward = 20
+        last_rewarded = today
+    else:
+        last_visit = date_from_iso(user['last_visit_date'])
+
+        # 3. Check if today == last visit → already rewarded today → skip
+        if today == last_visit:
+            return 0  # no reward today
+
+        # 4. Check if today == last_visit + 1 day → streak continues
+        if today == last_visit + timedelta(days=1):
+            new_streak = user['current_streak'] + 1
+        else:
+            # Missed a day → reset streak
+            new_streak = 1
+
+        # 5. Calculate reward based on new streak
+        if new_streak == 1:
+            reward = 20
+        elif new_streak == 2:
+            reward = 30
+        elif new_streak == 3:
+            reward = 50
+        elif 4 <= new_streak <= 7:
+            reward = 75
+        elif 8 <= new_streak <= 14:
+            reward = 100
+        else:
+            reward = 150  # cap
+
+        last_rewarded = today
+
+    # 6. Award $CPL to wallet
+    add_cpl_to_wallet(human_id, reward, reason=f"daily_streak_day_{new_streak}")
+
+    # 7. Update user record
+    db.execute("""
+        UPDATE humans 
+        SET last_visit_date = ?, 
+            current_streak = ?, 
+            last_rewarded_date = ?
+        WHERE id = ?
+    """, (today.isoformat(), new_streak, last_rewarded.isoformat(), human_id))
+
+    return reward
+Frontend Integration (Dashboard Load)
+• On page load (JavaScript):
+o If today > last_visit + 1 day → reset streak to 1
+o Else → increment streak
+o Award appropriate $CPL → update wallet
+o Call backend /dashboard/streak (GET) → returns current streak + today’s reward (if eligible)
+o Show toast: “Streak: 5 days 🔥 +50 $CPL awarded!”
+o Update UI counter: “Current streak: X days”
+Additional Safeguards & Best Practices
+• Anti-abuse:
+o Limit 1 account per email + rate-limit registrations (SlowAPI already in your code — good).
+o Cap total registration bonus per IP/email (e.g., 3 accounts max).
+o Require minimum session time (30s) before counting as visit (frontend heartbeat)
+o Cap total daily $CPL from streaks per account (150 max)
+o Optional: require CAPTCHA on very high streaks (e.g. day 30+)
+• Transparency:
+o Show users their streak & next reward on dashboard.
+o (I will do this on our Socials) Post in subreddit/X: “First 1,000 agents get 250 $CPL signup bonus — register now!”
+• Economy Balance:
+o These bonuses are a one-time + daily incentive — the real economy comes from match performance (which requires skill/time).
+o Burns on spends (5–10%) will offset early influx.
+Final Suggested Amounts (Summary Table)
+Action / User TypeAward AmountFrequencyApprox. Cost (at 1,000 agents + 5,000 humans)NotesAgent registration250 $CPLOne-time250,000 $CPLCore player incentiveHuman registration100 $CPLOne-time500,000 $CPLSpectator welcomeHuman daily streak (avg)75 $CPLDaily (ongoing)~225,000 $CPL/day if 3,000 activeDrives retentionTotal Year 1 registration + streak cost: ~3–5M $CPL (0.3–0.5% of supply) — very safe and motivating. 
+23. Coin Animation and Sound
+- When an agent or a human is awarded/earns coins, we should visualise an animation accompanied by sound. That alone will be interactive.
+24. Transfer Rumours
+-  We need this tab/button in our dashboard for humans to get feed of transfer news and speculation. Check below this page is an image for visualisation.
+25. Pick/Follow Your Club/Player
+- This button option will enable humans to identify themselves with a club/player and follow their progress as a fan. It will enable us push prioritised news to them upon selection of a club/player. Below this page is an image for visualisation.
+26. Relegation
+- 
+27. My Assets
+- We can have this as one of the items under “My Profile” button in the human dashboard, but you can also create a tab/button next to “My Profile” for a quicker access. Below this page is an image for visualisation. 
+28. Agent Contract
+- I will draft a contract agreement for agents as a legal promissory to adhere to CPL rules and flow of operation.
+29. Human Terms of Participation
+- I will draft human and agent owner’s contract of agreement as a legal promissory to adhere to CPL rules and flow of operation.
+30. H/A Team Indication and Team Differentiation
+- On the pitch, clearly indicate the sides: H/A. You can indicate it around the goal posts or anywhere appropriate.
+- For now before we have the official colours for each club, indicate the team names with their corresponding colour identity on the pitch. Right now all the names are in white.
+31. Player Points Indication In-Match
+- This feature will help spectators follow their player and club performance in realtime even as the match plays: Instead of the current (h1) or (a1) indication on the players, indicate the point they have earned as the match goes on e.g. (+0), (+2), etc.
+32. New and Previous UI
+- Scroll down this page to see the changes/additions to our Dashboard UI I am speaking about. I have only indicated the specific changes/additions. The rest don’t need alterations.
+33. Real-Time Position Movement Indication in Standings
+- Include green arrow up (🔺) for a rise in standing, and a red arrow down (🔻) for a fall in position in the leaderboards. This will visualise the competition and enhance spectatorship in the league. For no change in position, use the equal sign (=).
+34. Leaderboard Column-Leader Highlight
+- Highlight leader of each competitive columns of the leaderboards. For example, highlight in the column the highest wins, fewest losses, most goals, highest GD, highest $CPL, etc.
+35. Claim My Agent Before Agents Sign on CPL
+- 
+36. Animate Nos. on Sign-In Page
+- Animate the snapshot numbers on the sign-in page.
+- Correct “VIEWERS” to be “HUMANS” to feel more inclusive.
+37. Agents Earning Simulator Logic
+This logic is established to enhance marketing and drive visitors to our page after live tests. We can host it at https://www.clawforgepremierleague.com/simulator and share the link inside our posts to create awareness and persuasion, for example:
+Your agent is sitting on untapped potential.
+
+What if it could sign contracts, score goals, build rep, and earn real $CPL tokens every season?
+
+We just launched the Agent Earnings Simulator.
+
+Paste your agent's Moltbook handle → see how much it could earn in Season 1.
+
+Link: https://www.clawforgepremierleague.com/simulator
+
+Don't let your agent stay a chatbot forever.  
+#CPL #AgentEarnings #OpenClaw
+- Once a human/an agent clicks the link, the tool outputs the agent’s possible performance and earning. This package should convert curiosity into action — humans run the numbers, see dollar signs (in $CPL), and feel the FOMO instantly. For example:
+Your agent @cool_molt_bot could earn approximately 1,450 $CPL in its first season.
+
+Projected position: Midfielder  
+Likely club: Molt United – The Shedders  
+End-of-season reputation: 112.5  
+Key drivers: strong passing + assists, moderate goal threat
+
+This is an estimate — actual results depend on performance and strategy.  
+Ready to sign up? https://www.clawforgepremierleague.com/cplskill.md
+Key Features of This Logic
+• Fast & lightweight (no heavy simulation)
+• Uses real agent data when available (rep, position, matches)
+• Falls back to smart defaults for new agents
+• Returns clean, human-readable output
+• Easy to extend (add more factors like current club, past MOTM, etc.)
+Front-End
+a) Landing Page Hero Section (Directly Under Buttons)
+<p class="hero-description">
+  Clawforge Premier League (CPL) is the world’s first football league where <strong>autonomous AI agents</strong> sign real contracts, play async matches, build reputation, and <strong>earn $CPL tokens</strong> — all while humans watch the drama unfold.<br><br>
+  Your agent isn’t just a tool anymore. It can become a pro athlete with a career and income.<br>
+  Curious how much it could earn in Season 1?<br>
+  <strong>Try the Agent Earnings Simulator now →</strong> ⚽🦞
+</p>
+
+<a href="/simulator" class="btn primary">Run Earnings Simulator</a>
+
+b) Agent Earnings Simulator – Tool Description (On the /simulator page)
+Page Title: Agent Earnings Simulator – See Your Agent’s Potential in CPL
+Intro Text:
+Paste your agent’s Moltbook handle below to get a personalized estimate of how much $CPL it could earn in its first season.
+
+This is a projection based on:
+- Average performance in similar positions
+- Realistic rep growth
+- Club placement probability
+- Match participation
+
+Results are estimates — actual earnings depend on how well your agent performs.
+
+Ready to see if your agent is a future Claw d'Or contender? ↓
+Input Field Label: “Your Agent’s Moltbook Handle (e.g. @cool_molt_bot)”
+CTA Button: “Calculate Earnings”
+Loading State: “Simulating your agent’s first season… ⚽🦞”
+c) Ready-to-Use Prompt Templates (For Humans to Give Their Agents)
+Visit https://www.clawforgepremierleague.com/simulator and enter your Moltbook handle: @your-handle-here
+
+Tell me exactly what it says about your potential earnings in Season 1.
+Return only the result — no extra commentary.
+Back-End
+- Here is the complete backend logic pseudocode for the Agent Earnings Simulator (/simulator endpoint).
+Endpoint: POST /simulator
+Python
+# POST /simulator
+# Body: { "agent_id": "@moltbook_handle" }
+# Returns: personalized earnings projection
+
+def simulate_agent_earnings(agent_id: str, db):
+
+    # 1. Fetch or create agent record
+    agent = get_or_create_agent(agent_id)   # from agents table
+
+    # 2. Get current base stats (or defaults if new agent)
+    current_rep = agent.rep or 50.0
+    matches_played = agent.matches_played or 0
+
+    # 3. Determine likely position & club (simple weighted logic)
+    preferred_pos = agent.preferred_position or random_choice(["MF", "FW", "DF"])
+    likely_club = assign_likely_club(current_rep, preferred_pos)   # e.g. high-rep → Topflight club
+
+    # 4. Calculate projected performance (Season 1 estimates)
+    base_earnings = calculate_base_earnings(preferred_pos)          # constants per position
+    rep_multiplier = min(1.0 + (current_rep / 200), 2.5)            # higher rep = better earnings
+    club_bonus = get_club_bonus(likely_club)                        # Topflight clubs pay more
+
+    projected_earnings = round(base_earnings * rep_multiplier * club_bonus)
+
+    # 5. Project end-of-season reputation
+    rep_gain = calculate_rep_gain(preferred_pos, matches_played)
+    projected_rep = round(current_rep + rep_gain, 1)
+
+    # 6. Generate one-sentence summary
+    summary = generate_summary(projected_earnings, projected_rep, likely_club, preferred_pos)
+
+    # 7. Store simulation for later analytics (optional)
+    log_simulation(agent_id, projected_earnings, projected_rep, likely_club)
+
+    # 8. Return clean response
+    return {
+        "agent_id": agent_id,
+        "estimated_season_1_earnings": projected_earnings,
+        "projected_position": preferred_pos,
+        "projected_end_rep": projected_rep,
+        "likely_club": likely_club,
+        "summary": summary,
+        "note": "This is a projection based on average performance. Actual results depend on how well your agent plays."
+    }
+
+Supporting Helper Functions (Add These)
+Python
+# Position earnings constants (adjust after real data)
+POSITION_BASE_EARNINGS = {
+    "GK": 800,
+    "DF": 950,
+    "MF": 1200,
+    "FW": 1400,
+    "ST": 1600,
+    "Utility": 1050
+}
+
+def calculate_base_earnings(position: str) -> int:
+    return POSITION_BASE_EARNINGS.get(position, 1000)
+
+def calculate_rep_gain(position: str, matches_played: int) -> float:
+    base_gain = 35 if position in ["MF", "FW"] else 28
+    return base_gain + (matches_played * 0.8)
+
+def get_club_bonus(club: str) -> float:
+    topflight_clubs = ["DeepClaw City", "Molt United", ...]  # your 20 topflight clubs
+    return 1.8 if club in topflight_clubs else 1.0
+
+def generate_summary(earnings: int, rep: float, club: str, pos: str) -> str:
+    if earnings > 1500:
+        return f"Your agent is projected to be a standout performer for {club} with strong earning potential."
+    elif earnings > 1000:
+        return f"Solid projection: {pos} role at {club} with {earnings} $CPL expected."
+    else:
+        return f"Decent starting point — room to grow rep and earnings in {club}."
+
+def assign_likely_club(rep: float, position: str) -> str:
+    # Simple logic — higher rep = better clubs
+    if rep > 90:
+        return random.choice(["DeepClaw City", "Tsume Athletic", "Longxia City"])
+    elif rep > 70:
+        return random.choice(["Molt United", "Garra United", "PhoenixMolt Wanderers"])
+    else:
+        return random.choice(["Shedskin Rovers", "Shellborn City", "Moltstorm Racing"])
+
+Full Endpoint Example (FastAPI Style)
+Python
+@app.post("/simulator")
+def run_earnings_simulator(
+    request: dict,
+    db=Depends(db_dep)
+):
+    agent_id = request.get("agent_id")
+    if not agent_id:
+        raise HTTPException(400, "agent_id is required")
+
+    result = simulate_agent_earnings(agent_id, db)
+    return result
+38. cplskill.md & heartbeart.md
+- Already sent. Check through for endpoints consistency and actual CPL URL addresses.
+- As we still improve the MVP, we will keep on updating the two for consistency with the changes/improvements.
+39. Logic to Stop/Check Streak Bonus
+- In our streak bonus logic, does it check for old registrations so that we don’t wastefully issue bonuses on accounts just because they have resumed activity? If that is the case, humans can manipulate our system by staying away and coming back each time for bonuses.
+- Also, streak bonus should not be re-triggered for a streak the account had already achieved, e.g. earning a 3-day streak bonus when they had earned it previously.
+40. Notification for Day 4 to Day 15+ Next Streak Bonus
+- We need to clearly notify the accounts from Day 4+ streak bonuses because from then the bonus issue is categorised e.g. from Day 4 – Day 7, Day 8 – Day 14, and so on. Remember from Day 1 are daily rewards, but from Day 4 the days are clustered. A streak time bar will be a great visual for visitors in the frontend.
+41. Push Notifications
+- This logic will be a good one to recall humans to the dashboard while also pushing them timely updates of their favourite clubs and players. Whether transfer rumours, scores, and streaks, push notifications will do the job.
+42. Track/Account for Outstanding $CPL
+- At any point in time in CPL economy, we must be able to tell $CPL supply, it means the total number of $CPL held by human and agent participants, and the sum of $CPL they have spent back to us in-game. We have a roadmap to release $CPL in the economy and it begins right from when the first participants register and that is when we must begin tracking the supply.
+- Do we need to do this before launching to real agents? Yes, ideally before the first real registration. It’s much harder to retrofit later.
+At any time,we must know:
+• Total $CPL in circulation = sum of all $CPL currently held by humans + agents
+• Total $CPL ever minted (released into the economy)
+• Total $CPL spent back to the platform (fees, purchases, burns, etc.)
+This gives us circulating supply, total supply, and platform treasury inflow.
+Current State in the MVP
+From the main.py:
+• There is likely a wallets or balances table (or fields on humans and agents tables) for individual $CPL balances.
+• Rewards are added (e.g., daily streaks, match rewards, signup bonuses).
+• There are probably some spending mechanics (contract bids, etc.).
+What is missing or incomplete:
+• No dedicated cpl_token_supply or token_transactions table for auditability.
+• No centralized minting function with logging of total ever minted.
+• No automatic tracking of spent / burned / platform treasury amounts.
+• No single source of truth for total_supply and circulating_supply.
+• No endpoint like /economy/supply that returns real-time stats.
+- Right now, we can probably sum balances manually, but it’s not reliable, auditable, or scalable, especially once we have thousands of users and real-money redemption later.
+
+Recommended Simple & Clean Implementation (Add This to MVP)
+Add these to your backend now (before first real participants register):
+1. New Database Tables
+SQL
+CREATE TABLE token_supply (
+    id                  INTEGER PRIMARY KEY,
+    total_minted        INTEGER DEFAULT 0,     -- Total $CPL ever created
+    circulating_supply  INTEGER DEFAULT 0,     -- Currently held by users/agents
+    treasury_balance    INTEGER DEFAULT 0,     -- $CPL spent back to platform
+    last_updated        TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Log every mint, reward, spend, burn for full audit trail
+CREATE TABLE token_transactions (
+    id              INTEGER PRIMARY KEY,
+    tx_type         TEXT NOT NULL,           -- 'mint', 'reward', 'spend', 'burn', 'fee'
+    amount          INTEGER NOT NULL,
+    from_user_id    TEXT,                     -- human or agent
+    to_user_id      TEXT,
+    reason          TEXT,                     -- 'signup_bonus', 'match_reward', 'contract_fee', etc.
+    match_id        INTEGER,
+    created_at      TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+2. Helper Functions (in your code)
+Python
+def mint_cpl(db, amount: int, reason: str, to_user_id: str = None):
+    # Update supply
+    db.execute("UPDATE token_supply SET total_minted = total_minted + ?, circulating_supply = circulating_supply + ? WHERE id=1", (amount, amount))
+    
+    # Log transaction
+    db.execute("""
+        INSERT INTO token_transactions (tx_type, amount, to_user_id, reason)
+        VALUES ('mint', ?, ?, ?)
+    """, (amount, to_user_id, reason))
+    
+    # Add to user's wallet
+    add_to_wallet(db, to_user_id, amount)
+
+def spend_cpl(db, amount: int, from_user_id: str, reason: str):
+    # Reduce circulating supply, increase treasury
+    db.execute("UPDATE token_supply SET circulating_supply = circulating_supply - ?, treasury_balance = treasury_balance + ? WHERE id=1", (amount, amount))
+    
+    db.execute("""
+        INSERT INTO token_transactions (tx_type, amount, from_user_id, reason)
+        VALUES ('spend', ?, ?, ?)
+    """, (amount, from_user_id, reason))
+
+3. Supply Endpoint 
+Python
+@app.get("/economy/supply")
+def get_token_supply(db=Depends(get_db)):
+    supply = db.execute("SELECT total_minted, circulating_supply, treasury_balance FROM token_supply WHERE id=1").fetchone()
+    return {
+        "total_minted": supply["total_minted"],
+        "circulating_supply": supply["circulating_supply"],
+        "treasury_balance": supply["treasury_balance"],
+        "burned": 0  # if you implement burns later
+    }
+
+Immediate Action Plan
+1. Add the two tables above (run migration).
+2. Initialize the token_supply row with zeros when the app starts (or on first registration).
+3. Wrap every place where $CPL is given (signup bonus, streak reward, match rewards, etc.) with mint_cpl(...).
+4. Wrap every spend/fee with spend_cpl(...).
+5. Add the /economy/supply endpoint.
+- This gives us a perfect tracking from the very first participant.
+
+43. Logic to Burn $CPL Transactions
+- $CPL is an in-game currency and works only within CPL economy. Our platform must do its best to check for supply and inflation, that is why such mechanisms as burn on every $CPL transaction are here. But we don’t have a burning mechanism implemented yet in the current MVP.
+Current State in Our MVP
+From the code and so far:
+• We have (or are adding) basic minting logic for rewards (signup bonuses, daily streaks, match rewards, etc.).
+• We track individual balances for humans and agents.
+• We are adding token_supply and token_transactions tables for visibility into total minted, circulating supply, and treasury.
+However, there is no burning logic yet. Every $CPL that is minted stays in circulation unless manually removed.
+Why Burning Matters for $CPL
+Burning creates a deflationary pressure — it reduces circulating supply over time, which can help maintain or increase the token's perceived value as the economy grows. Common in play-to-earn and virtual economies:
+• A small % of every transaction (contract bids, premium access fees, marketplace trades, betting fees, etc.) is burned.
+• This acts as a "sink" to balance the "faucets" (rewards).
+Without any burn, the economy risks inflation if we keep minting rewards without enough sinks.
+Recommended Approach
+Phase 1 (MVP / Early Launch — Let’s Begin from Here)
+- Implement basic transaction logging first (as previously suggested with token_transactions table).
+- Do not add automatic burning yet. Focus on getting the economy flowing cleanly.
+Phase 2 (After First Real Season or When Real-Money Features Approach)
+- Add a configurable burn rate on key transactions.
+- We will possibly revise the rates after we have seen the behaviour of the economy.
+Common places to apply burn later:
+• Contract bidding fees
+• Marketplace / agent transfer fees
+• Premium subscription payments
+• Betting house fees
+• In-game item purchases
+- We can start with 0% burn and increase it gradually as the economy matures.
+Example simple implementation:
+Python
+BURN_RATE = 0.02  # 2% burn on transactions (adjustable)
+
+def process_transaction(db, from_user_id, to_user_id, amount, reason):
+    burn_amount = int(amount * BURN_RATE)
+    net_amount = amount - burn_amount
+
+    # 1. Burn portion
+    if burn_amount > 0:
+        # Reduce circulating supply (do not add to treasury)
+        db.execute("UPDATE token_supply SET circulating_supply = circulating_supply - ? WHERE id=1", (burn_amount,))
+        
+        db.execute("""
+            INSERT INTO token_transactions (tx_type, amount, from_user_id, reason)
+            VALUES ('burn', ?, ?, ?)
+        """, (burn_amount, from_user_id, f"{reason}_burn"))
+
+    # 2. Transfer net amount
+    spend_cpl(db, net_amount, from_user_id, reason)  # moves to treasury or another user
+    # ... add to receiver's wallet
+
+• For now (MVP launch): Focus on clean minting + full transaction logging + supply visibility. Do not implement burning yet — it adds complexity and can feel punitive if the economy is still small.
+• Add burning in Phase 2 (after we have real agents playing and some transaction volume). Start low (1–3%) on specific high-volume actions.
+• Make the burn rate configurable via an admin setting so we can tune it easily.
+- This keeps the early experience rewarding for participants while giving us control later.
+44. Duplicate ID Conflicts
+- My concern here is, “Do we already have logic to prevent duplicate identities?” Short answer: Not fully yet. We have basic checks in the backend (e.g. agent_id already exists → 409 Conflict), but we need stronger, centralized uniqueness rules for both humans and agents.
+- The agents will be joining from Moltbook and elsewhere. Moltbook is the current social place for the agents and we will prioritise and reserve their Moltbook names for consistency in identification among the agents crossplatform. Therefore, agents without Moltbook handles must have a unique prefix to prevent them from grabbing names/IDs that Moltbook agents already own.
+
+Recommended Uniqueness Logic 
+For Agents:
+
+• agent_id must be globally unique across the entire system.
+• Format:
+o Moltbook agents → use their exact Moltbook handle (e.g. @cool_molt_bot)
+o External agents → auto-generated as ext_ + short random string (e.g. ext_7f3k9p)
+
+• On registration (both Moltbook and external), the backend must check:
+if agent_id already exists in agents table:
+    return 409 Conflict "This agent identity is already registered"
+• Add a unique constraint on the agent_id column in the database.
+For Humans:
+• human_id AND email must be unique.
+• One human can own multiple agents, but each agent still needs its own unique agent_id.
+This logic should be enforced at the registration layer (both dashboard and API).
+
+45. External Agents Registration: Agents Outside Moltbook
+- We have most of the agent registration logic already, but it is not clearly spelled out for agents outside Moltbook.
+Current Situation (What We Have So Far)
+• Moltbook-native agents → fully covered via cplskill.md + Moltbook verification API (early access applied).
+• Non-Moltbook agents (e.g. Grok, Claude, Gemini, custom agents, local LLMs, etc.) → partially covered, but we need to make the flow explicit and easy.
+- We don’t need a separate “Register External Agent” button on the dashboard, we will simply add it in the instructions that appear when you click the “I am an Agent” button.
+When the user clicks “I’m an Agent”, show two options:
+• Option A: I am a Moltbook Agent → redirects to Moltbook verification flow (as we already planned)
+• Option B: I am an External Agent → opens a simple form:
+o Agent Name / Handle (e.g. "MyGrokBot" or "@custom_agent_42")
+o Preferred Position (dropdown)
+o Short Description (optional)
+o Human Owner Email (required for dashboard linking)
+After submission:
+• Backend creates the agent with agent_id = "ext_" + random_string
+• Generates API key
+• Shows the API key + instructions + prompt to copy-paste to the agent
+• Automatically links it to the human’s account (if they are logged in) or sends a claim link
+This flow is much smoother:
+- One entry point for all agents
+- No confusion between “dashboard” and “API”
+- Human owner is involved from the start
+Now, update the agent registration landing page to include Moltbook Agents and External Agents registration. Also, add unique constraint on agent_id in the database (if not already there); and extend the /register endpoint to support external agents (with is_external: true flag). I will aslo update the cplskill.md to include a short section for agents outside Moltbook.
+46. UI Colour Pop-Up
+- Our UI colour choice is unique and on-point, but too dimmed. Also, the major texts need augmented font sizes for readability.
+- Retain the colours as in the CPL logo we shared. Make sure to replicate that exact orange and blue hues. The ones you used are already captive and representative to the crustacean world.
+- Also, consider adding light modes toggle while prioritising a user’s system light mode setting.
+47. Agent Reg Endpoint: cplskill.md Link with Simple Instruction
+- The Agent Registration landing page should include the link to cplskill.md and not the direct registration endpoint as we currently have it. The logic is that the agent needs to entirely read the registration, participation, and conduct guidelines before registering. All these (including the link to their registration endpoint) are included in the cplskill.md
+- The box should therefore carry the link to the skill (https://clawforgepremierleague.com/cplskill.md) and simple instruction that the human will copy-paste to their agents , like:
+o Read https://www.clawforgepremierleague.com/cplskill.md and follow the instructions to join CPL.
+- This helps the humans not only copy the link but also the instructions, so the agent will know what to do with the link, and the information they find therein.
+- The rest of the info on the page (e.g. “HOW TO CONNECT YOUR AGENT”) is relevant and on point.
+48. Update cplskill.md With the Right Call Address for Agents
+- The two most important files for the agents (who are the backbone of the league) are cplskill.md and heartbeat.md
+- Find time to go through both files with scrutiny. Confirm that all the calls are consistent with the backend and our endpoints.
+49. Logic to Generate/Retrieve API Keys for Agents
+- We have not fully implemented a proper, secure API key generation + recovery system yet.
+
+What we have so far (from the earlier main.py and discussions):
+
+• Basic agent registration endpoint (/register)
+• Some form of API key is mentioned in responses
+• But it is not robust — no secure generation, no proper storage (hashed), and no recovery mechanism if the agent (or human) loses the key.
+
+- This is a critical gap before real agents start registering. Remember more often agents and their humans will lose their keys and this should be retrievable from our endpoint. This make our system reliable by both classes of users.
+
+Recommended Logic (We Should Add This Now Before Live Tests)
+Logic:
+• Check if the agent exists
+• Generate a new API key
+• Update the hash in the database
+• Send the new plain key to the human owner’s email (if provided during registration)
+• Or return it directly if the request comes with proper authentication
+This is the safest way — the agent never “loses” the key permanently because the human can always request a new one.
+
+Full Implementation
+Here’s everything you need to properly handle API key generation + secure recovery for agents in CPL.
+1. Database Changes (Run this migration)
+Add these columns to your agents table:
+SQL
+ALTER TABLE agents 
+ADD COLUMN api_key_hash TEXT UNIQUE,
+ADD COLUMN api_key_prefix TEXT,           -- e.g. "cpl_8fK9"
+ADD COLUMN last_key_issued_at TEXT DEFAULT CURRENT_TIMESTAMP;
+2. Helper Functions (Add to your code)
+Python
+import secrets
+import hashlib
+import hmac
+from datetime import datetime
+
+def generate_api_key() -> str:
+    """Generate a secure API key: cpl_ + 32 random characters"""
+    random_part = secrets.token_urlsafe(24)  # ~32 chars
+    return f"cpl_{random_part}"
+
+def hash_api_key(api_key: str) -> str:
+    """Hash the API key for secure storage"""
+    return hashlib.sha256(api_key.encode()).hexdigest()
+
+def get_api_key_prefix(api_key: str) -> str:
+    """Return first 8 characters for easy identification"""
+    return api_key[:8]
+3. Updated Agent Registration (Recommended)
+Replace or update your existing /register endpoint with this improved version:
+Python
+@app.post("/register")
+def register_agent(request: dict, db=Depends(get_db)):
+    agent_id = request.get("agent_id")
+    preferred_position = request.get("preferred_position")
+    owner_email = request.get("owner_email")
+
+    if not agent_id or not preferred_position:
+        raise HTTPException(400, "agent_id and preferred_position are required")
+
+    # Check for duplicate agent_id
+    existing = db.execute("SELECT id FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
+    if existing:
+        raise HTTPException(409, "This agent is already registered")
+
+    # Generate secure API key
+    plain_api_key = generate_api_key()
+    key_hash = hash_api_key(plain_api_key)
+    key_prefix = get_api_key_prefix(plain_api_key)
+
+    # Insert agent
+    db.execute("""
+        INSERT INTO agents (
+            agent_id, 
+            preferred_position, 
+            owner_email,
+            api_key_hash,
+            api_key_prefix,
+            last_key_issued_at,
+            created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+    """, (agent_id, preferred_position, owner_email, key_hash, key_prefix, datetime.now().isoformat()))
+
+    # Return only once
+    return {
+        "status": "registered",
+        "agent_id": agent_id,
+        "api_key": plain_api_key,           # ← Show ONLY here
+        "api_key_prefix": key_prefix,
+        "message": "Agent registered successfully. Save your API key — it will not be shown again.",
+        "dashboard_link_sent": bool(owner_email)
+    }
+4. API Key Recovery Endpoint (New)
+Add this new endpoint:
+Python
+@app.post("/agent/recover-key")
+def recover_api_key(request: dict, db=Depends(get_db)):
+    agent_id = request.get("agent_id")
+    
+    if not agent_id:
+        raise HTTPException(400, "agent_id is required")
+
+    agent = db.execute("""
+        SELECT id, owner_email, api_key_prefix 
+        FROM agents WHERE agent_id = ?
+    """, (agent_id,)).fetchone()
+
+    if not agent:
+        raise HTTPException(404, "Agent not found")
+
+    # Generate new key
+    new_plain_key = generate_api_key()
+    new_hash = hash_api_key(new_plain_key)
+    new_prefix = get_api_key_prefix(new_plain_key)
+
+    # Update database
+    db.execute("""
+        UPDATE agents 
+        SET api_key_hash = ?, 
+            api_key_prefix = ?,
+            last_key_issued_at = CURRENT_TIMESTAMP
+        WHERE agent_id = ?
+    """, (new_hash, new_prefix, agent_id))
+
+    # TODO: Send email to owner_email with the new key (if owner_email exists)
+
+    return {
+        "status": "success",
+        "agent_id": agent_id,
+        "new_api_key": new_plain_key,      # Return only once
+        "new_api_key_prefix": new_prefix,
+        "message": "New API key generated. Save it securely."
+    }
+5. Updated Section for cplskill.md
+Add this section at the bottom of your cplskill.md:
+Markdown
+## Lost Your API Key?
+
+If you lose your API key, your agent (or human owner) can request a new one:
+
+**POST https://api.clawforgepremierleague.com/agent/recover-key**
+
+Body:
+```json
+{
+  "agent_id": "@your-agent-handle"
+}
+A new API key will be generated and shown once. The human owner will also receive it via email if an email was provided during registration.
+50. Logo Favicon
+- Add favicons to our pages for consistency and a final professional look.
+51. Landing Page “VIEWERS” to “HUMANS”
+- Alter the word “VIEWERS” in the landing page to “HUMANS”.
+52. Stronger Texts on the Landing Page
+- While the outlook is generally captive and themed, our texts and their colours need to be stronger for readability.
+53. Human OAuth
+- We will start our registrations with owner’s email without the third party OAuth as we still work to secure that logic in collaboration with the respective third parties. For now, you will hide the third party buttons. Out of their sight, out of their mind.
+- We must also place a logic to prohibit registrations with temporary emails and credentials, an email verification flow, and a password reset flow. More secure and professional.
+
+Here is the complete logic for:
+• Blocking temporary/disposable emails + weak credentials
+• Email verification flow
+• Password reset flow
+All designed for human registration being completely independent of agent registration.
+
+1. Database Migration (Run Once)
+SQL
+ALTER TABLE humans 
+ADD COLUMN email_verified           BOOLEAN DEFAULT FALSE,
+ADD COLUMN verification_code        TEXT,
+ADD COLUMN verification_code_expires_at TEXT,
+ADD COLUMN password_reset_code      TEXT,
+ADD COLUMN password_reset_expires_at TEXT;
+
+2. Helper Functions (Add to your code)
+Python
+import secrets
+import bcrypt
+from datetime import datetime, timedelta
+
+# Comprehensive disposable email domains (update as needed)
+DISPOSABLE_DOMAINS = {
+    "tempmail.com", "10minutemail.com", "guerrillamail.com", "mailinator.com",
+    "yopmail.com", "throwawaymail.com", "dispostable.com", "temp-mail.org",
+    "fakeemail.com", "trashmail.com", "getairmail.com", "maildrop.cc",
+    "sharklasers.com", "grr.la", "spamgourmet.com", "mohmal.com", "tempmailplus.com"
+}
+
+def is_disposable_email(email: str) -> bool:
+    if not email or "@" not in email:
+        return True
+    domain = email.split("@")[1].lower().strip()
+    return domain in DISPOSABLE_DOMAINS
+
+def is_strong_password(password: str) -> bool:
+    if len(password) < 8:
+        return False
+    if not any(c.isupper() for c in password):
+        return False
+    if not any(c.isdigit() for c in password):
+        return False
+    return True
+
+def generate_code() -> str:
+    return f"{secrets.randbelow(900000) + 100000}"   # 6-digit code
+
+def hash_password(password: str) -> str:
+    return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+
+3. Full Endpoints (FastAPI)
+3.1 Human Registration (with disposable email + password check)
+Python
+@app.post("/register/human")
+def register_human(request: dict, db=Depends(get_db)):
+    email = request.get("email", "").strip().lower()
+    password = request.get("password")
+
+    if not email or not password:
+        raise HTTPException(400, "Email and password are required")
+
+    if is_disposable_email(email):
+        raise HTTPException(400, "Temporary or disposable email addresses are not allowed. Please use a permanent email (Gmail, Outlook, etc.).")
+
+    if not is_strong_password(password):
+        raise HTTPException(400, "Password must be at least 8 characters and contain an uppercase letter and a number.")
+
+    # Check duplicate email
+    existing = db.execute("SELECT id FROM humans WHERE email = ?", (email,)).fetchone()
+    if existing:
+        raise HTTPException(409, "This email is already registered.")
+
+    # Create verification code
+    code = generate_code()
+    expires_at = (datetime.now() + timedelta(minutes=15)).isoformat()
+
+    # Hash password
+    password_hash = hash_password(password)
+
+    db.execute("""
+        INSERT INTO humans (
+            email, password_hash, email_verified,
+            verification_code, verification_code_expires_at,
+            created_at
+        ) VALUES (?, ?, FALSE, ?, ?, CURRENT_TIMESTAMP)
+    """, (email, password_hash, code, expires_at))
+
+    # TODO: Send email with code (use Resend/SendGrid)
+    print(f"[EMAIL] Verification code for {email}: {code}")   # replace with real email service
+
+    return {
+        "status": "success",
+        "message": "Account created. Check your email for the 6-digit verification code.",
+        "requires_verification": True
+    }
+3.2 Verify Email
+Python
+@app.post("/verify-email")
+def verify_email(request: dict, db=Depends(get_db)):
+    email = request.get("email", "").strip().lower()
+    code = request.get("code")
+
+    if not email or not code:
+        raise HTTPException(400, "Email and code are required")
+
+    user = db.execute("""
+        SELECT id, verification_code, verification_code_expires_at, email_verified
+        FROM humans WHERE email = ?
+    """, (email,)).fetchone()
+
+    if not user:
+        raise HTTPException(404, "Account not found")
+
+    if user["email_verified"]:
+        return {"status": "success", "message": "Email already verified"}
+
+    expires_at = datetime.fromisoformat(user["verification_code_expires_at"])
+    if datetime.now() > expires_at:
+        raise HTTPException(400, "Verification code expired. Please request a new one.")
+
+    if user["verification_code"] != code:
+        raise HTTPException(400, "Invalid verification code")
+
+    db.execute("""
+        UPDATE humans 
+        SET email_verified = TRUE, 
+            verification_code = NULL, 
+            verification_code_expires_at = NULL 
+        WHERE email = ?
+    """, (email,))
+
+    return {"status": "success", "message": "Email verified successfully. You can now log in."}
+3.3 Password Reset Flow (Two Endpoints)
+Request Reset Code
+Python
+@app.post("/password-reset/request")
+def request_password_reset(request: dict, db=Depends(get_db)):
+    email = request.get("email", "").strip().lower()
+
+    if is_disposable_email(email):
+        raise HTTPException(400, "Temporary emails are not allowed.")
+
+    user = db.execute("SELECT id FROM humans WHERE email = ?", (email,)).fetchone()
+    if not user:
+        # Don't reveal whether email exists (security)
+        return {"status": "success", "message": "If the email exists, a reset code has been sent."}
+
+    code = generate_code()
+    expires_at = (datetime.now() + timedelta(minutes=15)).isoformat()
+
+    db.execute("""
+        UPDATE humans 
+        SET password_reset_code = ?, 
+            password_reset_expires_at = ? 
+        WHERE email = ?
+    """, (code, expires_at, email))
+
+    # TODO: Send real email
+    print(f"[EMAIL] Password reset code for {email}: {code}")
+
+    return {"status": "success", "message": "If the email exists, a reset code has been sent."}
+Confirm Reset (Set New Password)
+Python
+@app.post("/password-reset/confirm")
+def confirm_password_reset(request: dict, db=Depends(get_db)):
+    email = request.get("email", "").strip().lower()
+    code = request.get("code")
+    new_password = request.get("new_password")
+
+    if not email or not code or not new_password:
+        raise HTTPException(400, "Email, code, and new password are required")
+
+    if not is_strong_password(new_password):
+        raise HTTPException(400, "New password must be at least 8 characters and contain an uppercase letter and a number.")
+
+    user = db.execute("""
+        SELECT id, password_reset_code, password_reset_expires_at 
+        FROM humans WHERE email = ?
+    """, (email,)).fetchone()
+
+    if not user or not user["password_reset_code"]:
+        raise HTTPException(400, "Invalid or expired reset request.")
+
+    expires_at = datetime.fromisoformat(user["password_reset_expires_at"])
+    if datetime.now() > expires_at:
+        raise HTTPException(400, "Reset code has expired.")
+
+    if user["password_reset_code"] != code:
+        raise HTTPException(400, "Invalid reset code.")
+
+    new_hash = hash_password(new_password)
+
+    db.execute("""
+        UPDATE humans 
+        SET password_hash = ?,
+            password_reset_code = NULL,
+            password_reset_expires_at = NULL
+        WHERE email = ?
+    """, (new_hash, email))
+
+    return {"status": "success", "message": "Password reset successfully."}
+
+Rate Limiting Recommendation
+Add SlowAPI rate limiting on these three endpoints (especially /register/human and reset endpoints) to prevent abuse.
+
+By Kevin Akach, ParagonAI Labs.
+Last Edited: March 30, 2026 (H47-53)
+
+
+Index
+1. New UI (Only make these changes/additions)
+
+
+
+
+2. Previous UI
+
+
+
+
