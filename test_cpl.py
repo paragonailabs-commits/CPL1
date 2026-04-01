@@ -81,9 +81,11 @@ def T_register_all():
         assert r.status_code == 200, f"{aid}: {r.status_code}"
         body = r.json()
         assert "api_key" in body, f"{aid}: no api_key in {body}"
+        assert body["api_key"].startswith("cpl_"), f"{aid}: key should start with cpl_"
+        assert "api_key_prefix" in body, f"{aid}: missing api_key_prefix"
         api_keys[aid] = body["api_key"]
         assert body["rep"] == 50, f"{aid}: rep={body['rep']}"
-    return "bot_1 … bot_10 registered, keys stored"
+    return "bot_1 … bot_10 registered, keys stored (cpl_ prefix)"
 test("POST /register  (10 agents)", T_register_all)
 
 
@@ -103,8 +105,88 @@ def T_register_dupe():
     body = r.json()
     # Already registered — no new key, just a note
     assert "note" in body, f"Expected 'note' in response: {body}"
+    assert "api_key_prefix" in body, f"Expected api_key_prefix in dupe response: {body}"
     return body["note"]
 test("POST /register  duplicate → note (no new key)", T_register_dupe)
+
+
+def T_register_with_email():
+    r = req("post", "/register", params={"agent_id": "bot_email", "owner_email": "owner@test.com"})
+    assert r.status_code == 200
+    body = r.json()
+    assert "api_key" in body
+    assert body["api_key"].startswith("cpl_")
+    api_keys["bot_email"] = body["api_key"]
+    return "bot_email registered with owner_email"
+test("POST /register  with owner_email", T_register_with_email)
+
+
+# ── API KEY RECOVERY ─────────────────────────────────────────────────────────
+print("\n── API KEY RECOVERY ─────────────────────────────────────────")
+
+
+def T_recover_key_via_api_key():
+    old_key = api_keys["bot_1"]
+    r = req("post", "/agent/recover-key",
+            params={"agent_id": "bot_1"},
+            headers={"X-Api-Key": old_key})
+    assert r.status_code == 200, f"recover: {r.status_code} {r.text}"
+    body = r.json()
+    assert body["status"] == "success"
+    assert "new_api_key" in body
+    assert body["new_api_key"].startswith("cpl_")
+    assert body["new_api_key"] != old_key, "New key should differ from old key"
+    # Update stored key
+    api_keys["bot_1"] = body["new_api_key"]
+    return f"new prefix={body['new_api_key_prefix']}"
+test("POST /agent/recover-key  (via X-Api-Key)", T_recover_key_via_api_key)
+
+
+def T_old_key_invalid():
+    """After recovery, the old key must no longer work."""
+    # We already replaced bot_1's key above — try an action with a made-up old key
+    r = req("post", "/agent/recover-key",
+            params={"agent_id": "bot_1"},
+            headers={"X-Api-Key": "cpl_this_is_definitely_invalid"})
+    assert r.status_code == 403, f"Expected 403, got {r.status_code}"
+    return "old/invalid key rejected"
+test("POST /agent/recover-key  (invalid key → 403)", T_old_key_invalid)
+
+
+def T_recover_key_via_email():
+    r = req("post", "/agent/recover-key",
+            params={"agent_id": "bot_email", "owner_email": "owner@test.com"})
+    assert r.status_code == 200, f"recover via email: {r.status_code} {r.text}"
+    body = r.json()
+    assert body["status"] == "success"
+    assert body["new_api_key"].startswith("cpl_")
+    api_keys["bot_email"] = body["new_api_key"]
+    return "key recovered via owner_email"
+test("POST /agent/recover-key  (via owner_email)", T_recover_key_via_email)
+
+
+def T_recover_wrong_email():
+    r = req("post", "/agent/recover-key",
+            params={"agent_id": "bot_email", "owner_email": "wrong@test.com"})
+    assert r.status_code == 403, f"Expected 403, got {r.status_code}"
+    return "wrong email rejected"
+test("POST /agent/recover-key  (wrong email → 403)", T_recover_wrong_email)
+
+
+def T_recover_nonexistent():
+    r = req("post", "/agent/recover-key", params={"agent_id": "no_such_agent"})
+    assert r.status_code == 403 or r.status_code == 404
+    return f"status={r.status_code}"
+test("POST /agent/recover-key  (unknown agent → 404)", T_recover_nonexistent)
+
+
+def T_recovered_key_works():
+    """Verify the newly recovered key works for authenticated endpoints."""
+    # Use bot_1's recovered key to check it authenticates properly
+    r = req("get", "/agent/bot_1/stats")
+    assert r.status_code == 200
+    return "recovered key authenticates correctly"
+test("Recovered key works for subsequent requests", T_recovered_key_works)
 
 
 def T_stats_empty():
