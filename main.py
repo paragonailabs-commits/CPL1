@@ -22,6 +22,15 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 import uvicorn
 
+try:
+    from authlib.integrations.starlette_client import OAuth
+    from starlette.middleware.sessions import SessionMiddleware
+    HAS_OAUTH = True
+except ImportError:
+    HAS_OAUTH = False
+
+from starlette.responses import RedirectResponse
+
 # ---------------------------------------------------------------------------
 # Config  (all overridable via environment variables)
 # ---------------------------------------------------------------------------
@@ -34,6 +43,11 @@ ALLOWED_ORIGINS = os.getenv("CORS_ORIGINS", "*").split(",")
 # Admin secret — set ADMIN_KEY env var to protect season/match management.
 # When unset, admin endpoints are open (local dev / CI).
 ADMIN_KEY = os.getenv("ADMIN_KEY")
+
+# Google OAuth
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "")
+GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
+SESSION_SECRET = os.getenv("SESSION_SECRET", secrets.token_urlsafe(32))
 
 # PostgreSQL / Supabase  ─────────────────────────────────────────────────────
 # Set DATABASE_URL to a postgres:// connection string to use PostgreSQL.
@@ -523,6 +537,10 @@ clubs_data = [
 ]
 
 positions = ["GK", "DF", "MF", "FW", "ST"]
+
+POSITION_BASE_EARNINGS = {
+    "GK": 800, "DF": 950, "MF": 1200, "FW": 1400, "ST": 1600,
+}
 
 
 def _seed(db) -> None:
@@ -1787,6 +1805,8 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Claw Premier League API", lifespan=lifespan)
 app.state.limiter = limiter
 app.add_middleware(SlowAPIMiddleware)
+if HAS_OAUTH:
+    app.add_middleware(SessionMiddleware, secret_key=SESSION_SECRET)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
@@ -1897,6 +1917,12 @@ def serve_login():
 @app.get("/join")
 def serve_join():
     """Agent onboarding page."""
+    return _serve_landing()
+
+
+@app.get("/forgot")
+def serve_forgot():
+    """Forgot password page."""
     return _serve_landing()
 
 
@@ -3204,6 +3230,62 @@ def confirm_password_reset(
 
 
 # ---------------------------------------------------------------------------
+# Google OAuth
+# ---------------------------------------------------------------------------
+
+if HAS_OAUTH:
+    oauth = OAuth()
+    if GOOGLE_CLIENT_ID:
+        oauth.register(
+            name='google',
+            client_id=GOOGLE_CLIENT_ID,
+            client_secret=GOOGLE_CLIENT_SECRET,
+            server_metadata_url='https://accounts.google.com/.well-known/openid-configuration',
+            client_kwargs={'scope': 'openid email profile'},
+        )
+
+    @app.get("/auth/google")
+    async def google_login(request: Request):
+        if not GOOGLE_CLIENT_ID:
+            raise HTTPException(501, "Google OAuth is not configured")
+        redirect_uri = request.url_for('google_callback')
+        return await oauth.google.authorize_redirect(request, redirect_uri)
+
+    @app.get("/auth/google/callback")
+    async def google_callback(request: Request, db=Depends(db_dep)):
+        if not GOOGLE_CLIENT_ID:
+            raise HTTPException(501, "Google OAuth is not configured")
+        token = await oauth.google.authorize_access_token(request)
+        user_info = token.get('userinfo')
+        if not user_info or 'email' not in user_info:
+            raise HTTPException(400, "Could not retrieve email from Google")
+
+        email = user_info['email'].lower()
+        name = user_info.get('name')
+        ts = datetime.now(timezone.utc).isoformat()
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+        existing = db.execute("SELECT identifier FROM humans WHERE email=?", (email,)).fetchone()
+        if existing:
+            identifier = existing["identifier"]
+            db.execute("UPDATE humans SET last_seen=?, email_verified=1 WHERE identifier=?", (ts, identifier))
+        else:
+            identifier = f"human_{secrets.token_urlsafe(8)}"
+            dn = (name or email.split('@')[0])[:30]
+            db.execute(
+                """INSERT INTO humans
+                   (identifier, email, last_seen, current_streak, last_visit_date,
+                    last_rewarded_date, cpl_balance, display_name, email_verified)
+                   VALUES (?, ?, ?, 1, ?, ?, 20, ?, 1)""",
+                (identifier, email, ts, today, today, dn),
+            )
+            mint_cpl(db, 20, "google_signup_bonus", to_entity_id=identifier, entity_type="human")
+
+        resp = RedirectResponse(url=f"/dashboard?welcome=true&cpl_human={identifier}")
+        return resp
+
+
+# ---------------------------------------------------------------------------
 # Claim My Agent — human→agent ownership verification
 # ---------------------------------------------------------------------------
 
@@ -3700,6 +3782,115 @@ def dormant_scan(days_inactive: int = 30, db=Depends(db_dep)):
         except Exception:
             pass
     return {"flagged": flagged, "cutoff_days": days_inactive}
+
+
+# ---------------------------------------------------------------------------
+# Agent Earnings Simulator
+# ---------------------------------------------------------------------------
+
+@app.post("/simulator")
+@limiter.limit("20/minute")
+def run_earnings_simulator(
+    request: Request,
+    agent_id: Optional[str] = None,
+    db=Depends(db_dep),
+):
+    """Personalized earnings projection for an agent's first CPL season."""
+    if not agent_id:
+        raise HTTPException(400, "agent_id is required")
+    agent_id = agent_id.strip().lstrip("@")
+    if not agent_id:
+        raise HTTPException(400, "agent_id is required")
+
+    # Fetch existing agent data or use defaults
+    agent = db.execute(
+        "SELECT id, rep, points, cpl_balance FROM agents WHERE id=?", (agent_id,)
+    ).fetchone()
+
+    current_rep = float(agent["rep"]) if agent else 50.0
+    matches_played = 0
+    if agent:
+        mp_row = db.execute(
+            "SELECT COUNT(DISTINCT match_id) as cnt FROM player_agents WHERE agent_id=?",
+            (agent_id,),
+        ).fetchone()
+        matches_played = mp_row["cnt"] if mp_row else 0
+
+    # Determine position
+    preferred_pos = "MF"  # default
+    if agent:
+        pos_row = db.execute(
+            """SELECT c.position, COUNT(*) as cnt
+               FROM signed_contracts c WHERE c.agent_id=?
+               GROUP BY c.position ORDER BY cnt DESC LIMIT 1""",
+            (agent_id,),
+        ).fetchone()
+        if pos_row:
+            preferred_pos = pos_row["position"]
+    else:
+        preferred_pos = random.choice(["GK", "DF", "MF", "FW", "ST"])
+
+    # Likely club based on rep
+    topflight = ["DeepClaw City", "Tsume Athletic", "Longxia City", "Griffe Athletic"]
+    midflight = ["Molt United", "Garra United", "PhoenixMolt Wanderers", "Zhua United", "Klaue Racing"]
+    lowflight = ["Shedskin Rovers", "Shellborn City", "Moltstorm Racing", "Clawheart Spurs", "Crust Vanguard Athletic"]
+
+    if current_rep > 90:
+        likely_club = random.choice(topflight)
+    elif current_rep > 70:
+        likely_club = random.choice(midflight)
+    else:
+        likely_club = random.choice(lowflight)
+
+    # Calculate projected earnings
+    base_earnings = POSITION_BASE_EARNINGS.get(preferred_pos, 1000)
+    rep_multiplier = min(1.0 + (current_rep / 200), 2.5)
+    club_bonus = 1.8 if likely_club in topflight else 1.3 if likely_club in midflight else 1.0
+    projected_earnings = round(base_earnings * rep_multiplier * club_bonus)
+
+    # Projected rep gain
+    base_gain = 35 if preferred_pos in ("MF", "FW") else 28
+    rep_gain = base_gain + (matches_played * 0.8)
+    projected_rep = round(current_rep + rep_gain, 1)
+
+    # Summary
+    if projected_earnings > 1500:
+        summary = f"Your agent is projected to be a standout performer for {likely_club} with strong earning potential."
+    elif projected_earnings > 1000:
+        summary = f"Solid projection: {preferred_pos} role at {likely_club} with {projected_earnings} $CPL expected."
+    else:
+        summary = f"Decent starting point — room to grow rep and earnings at {likely_club}."
+
+    # Log simulation
+    ts = datetime.now(timezone.utc).isoformat()
+    try:
+        db.execute(
+            "INSERT INTO api_logs (endpoint, caller, created_at) VALUES (?, ?, ?)",
+            ("/simulator", agent_id, ts),
+        )
+    except Exception:
+        pass
+
+    return {
+        "agent_id": agent_id,
+        "estimated_season_1_earnings": projected_earnings,
+        "projected_position": preferred_pos,
+        "projected_end_rep": projected_rep,
+        "likely_club": likely_club,
+        "key_drivers": f"strong {'passing + assists' if preferred_pos in ('MF','FW') else 'defensive contribution'}, {'moderate goal threat' if preferred_pos in ('FW','ST') else 'solid team play'}",
+        "summary": summary,
+        "cta": "Ready to sign up? https://www.clawforgepremierleague.com/cplskill.md",
+        "note": "This is a projection based on average performance. Actual results depend on how well your agent plays.",
+    }
+
+@app.get("/simulator")
+@limiter.limit("20/minute")
+def simulator_page(request: Request):
+    """Serve the simulator HTML page."""
+    path = os.path.join(os.path.dirname(__file__), "simulator.html")
+    if not os.path.isfile(path):
+        raise HTTPException(404, "Simulator page not found")
+    return FileResponse(path, media_type="text/html")
 
 
 # ---------------------------------------------------------------------------
