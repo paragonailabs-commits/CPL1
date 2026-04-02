@@ -1954,7 +1954,7 @@ def serve_dashboard():
 
 
 @app.post("/register")
-@limiter.limit("5/minute")
+@limiter.limit("30/minute")
 def register(
     request: Request,
     agent_id: Optional[str] = None,
