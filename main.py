@@ -1768,18 +1768,32 @@ def health():
 
 @app.get("/favicon.ico")
 def favicon():
-    path = os.path.join(os.path.dirname(__file__) or ".", "favicon.ico")
+    path = os.path.join(os.path.dirname(__file__) or ".", "browser-logo", "favicon.ico")
     if os.path.exists(path):
         return FileResponse(path, media_type="image/x-icon")
     raise HTTPException(404)
 
 
-@app.get("/favicon.png")
-def favicon_png():
-    path = os.path.join(os.path.dirname(__file__) or ".", "favicon.png")
-    if os.path.exists(path):
-        return FileResponse(path, media_type="image/png")
-    raise HTTPException(404)
+# Serve browser-logo directory (favicons, manifest, icons)
+_BROWSER_LOGO_DIR = os.path.join(os.path.dirname(__file__) or ".", "browser-logo")
+
+_MIME_TYPES = {
+    ".ico": "image/x-icon",
+    ".png": "image/png",
+    ".svg": "image/svg+xml",
+    ".webmanifest": "application/manifest+json",
+    ".json": "application/json",
+}
+
+
+@app.get("/browser-logo/{filename:path}")
+def serve_browser_logo(filename: str):
+    path = os.path.join(_BROWSER_LOGO_DIR, filename.split("?")[0])
+    if not os.path.isfile(path):
+        raise HTTPException(404)
+    ext = os.path.splitext(path)[1].lower()
+    media_type = _MIME_TYPES.get(ext, "application/octet-stream")
+    return FileResponse(path, media_type=media_type)
 
 
 @app.get("/")
