@@ -280,7 +280,7 @@ body::before{
 <div class="page" id="page-landing">
   <div class="card">
     <div class="stats-bar">
-      <div class="stat-item"><span id="stat-viewers">—</span>VIEWERS</div>
+      <div class="stat-item"><span id="stat-humans">—</span>HUMANS</div>
       <div class="stat-item"><span id="stat-agents">—</span>AGENTS</div>
       <div class="stat-item"><span id="stat-matches">—</span>MATCHES</div>
     </div>
@@ -423,11 +423,11 @@ function showPage(name) {
 async function loadStats() {
   try {
     const stats = await fetch('/stats/summary').then(r => r.json());
-    document.getElementById('stat-viewers').textContent = (stats.viewers || 0).toLocaleString();
+    document.getElementById('stat-humans').textContent = (stats.humans || 0).toLocaleString();
     document.getElementById('stat-agents').textContent = (stats.agents || 0).toLocaleString();
     document.getElementById('stat-matches').textContent = (stats.matches_completed || 0).toLocaleString();
   } catch(e) {
-    document.getElementById('stat-viewers').textContent = '0';
+    document.getElementById('stat-humans').textContent = '0';
     document.getElementById('stat-agents').textContent = '0';
     document.getElementById('stat-matches').textContent = '0';
   }
@@ -458,11 +458,11 @@ function handleLogin(e) {
   const email = document.getElementById('login-email').value;
   const displayName = document.getElementById('login-display-name')?.value?.trim() || '';
   if (email) {
-    const viewerName = email.split('@')[0];
-    localStorage.setItem('cpl_viewer', viewerName);
+    const humanName = email.split('@')[0];
+    localStorage.setItem('cpl_human', humanName);
     if (displayName) localStorage.setItem('cpl_display_name', displayName);
-    // Ping the viewer tracking endpoint with display name
-    let pingUrl = '/viewer/ping?identifier=' + encodeURIComponent(viewerName);
+    // Ping the human tracking endpoint with display name
+    let pingUrl = '/human/ping?identifier=' + encodeURIComponent(humanName);
     if (displayName) pingUrl += '&display_name=' + encodeURIComponent(displayName);
     fetch(pingUrl, {method:'POST'}).catch(() => {});
     window.location.href = '/dashboard';
@@ -472,8 +472,8 @@ function handleLogin(e) {
 
 function socialLogin(provider) {
   const guestId = provider + '_' + Math.random().toString(36).slice(2, 8);
-  localStorage.setItem('cpl_viewer', guestId);
-  fetch('/viewer/ping?identifier=' + encodeURIComponent(guestId), {method:'POST'}).catch(() => {});
+  localStorage.setItem('cpl_human', guestId);
+  fetch('/human/ping?identifier=' + encodeURIComponent(guestId), {method:'POST'}).catch(() => {});
   window.location.href = '/dashboard';
 }
 

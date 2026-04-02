@@ -529,37 +529,37 @@ def T_stats_summary():
     assert r.status_code == 200
     body = r.json()
     assert "agents" in body
-    assert "viewers" in body
+    assert "humans" in body
     assert "matches_completed" in body
     assert "matches_live" in body
     assert body["agents"] >= 10
-    return f"agents={body['agents']} viewers={body['viewers']} completed={body['matches_completed']}"
+    return f"agents={body['agents']} humans={body['humans']} completed={body['matches_completed']}"
 test("GET /stats/summary  real counts", T_stats_summary)
 
 
-# ── NEW: VIEWER TRACKING ──────────────────────────────────────────────────────
-print("\n── VIEWER TRACKING ──────────────────────────────────────────")
+# ── NEW: HUMAN TRACKING ──────────────────────────────────────────────────────
+print("\n── HUMAN TRACKING ──────────────────────────────────────────")
 
 
-def T_viewer_ping():
-    r = req("post", "/viewer/ping", params={"identifier": "test_viewer_1"})
+def T_human_ping():
+    r = req("post", "/human/ping", params={"identifier": "test_human_1"})
     assert r.status_code == 200
     assert r.json()["status"] == "ok"
     # Ping again (should upsert, not fail)
-    r2 = req("post", "/viewer/ping", params={"identifier": "test_viewer_1"})
+    r2 = req("post", "/human/ping", params={"identifier": "test_human_1"})
     assert r2.status_code == 200
-    return "viewer pinged + upsert ok"
-test("POST /viewer/ping  track viewer", T_viewer_ping)
+    return "human pinged + upsert ok"
+test("POST /human/ping  track human", T_human_ping)
 
 
-def T_viewer_counted():
-    # Ping a second distinct viewer
-    req("post", "/viewer/ping", params={"identifier": "test_viewer_2"})
+def T_human_counted():
+    # Ping a second distinct human
+    req("post", "/human/ping", params={"identifier": "test_human_2"})
     r = req("get", "/stats/summary")
     body = r.json()
-    assert body["viewers"] >= 2, f"expected >= 2 viewers, got {body['viewers']}"
-    return f"viewers={body['viewers']}"
-test("GET /stats/summary  viewers counted after ping", T_viewer_counted)
+    assert body["humans"] >= 2, f"expected >= 2 humans, got {body['humans']}"
+    return f"humans={body['humans']}"
+test("GET /stats/summary  humans counted after ping", T_human_counted)
 
 
 # ── NEW: PERSISTENT CHAT ──────────────────────────────────────────────────────
@@ -651,21 +651,21 @@ test("GET /leaderboard  includes fouls & cards", T_leaderboard_has_fouls)
 print("\n── CLAIM MY AGENT ───────────────────────────────────────────")
 
 
-def T_claim_generate_no_viewer():
-    """Should fail if the human_id is not a known viewer."""
+def T_claim_generate_no_human():
+    """Should fail if the human_id is not a known human."""
     r = req("post", "/claim/generate", params={
         "agent_id": "bot_1",
         "human_id": "nobody_unknown_xyz",
     })
     assert r.status_code == 401, f"expected 401, got {r.status_code}"
-    return "401 unknown viewer"
-test("POST /claim/generate  unknown viewer → 401", T_claim_generate_no_viewer)
+    return "401 unknown human"
+test("POST /claim/generate  unknown human → 401", T_claim_generate_no_human)
 
 
 def T_claim_generate_bad_agent():
     """Should fail if the agent doesn't exist."""
-    # First ensure the human is a known viewer
-    req("post", "/viewer/ping", params={"identifier": "claim_tester"})
+    # First ensure the human is known
+    req("post", "/human/ping", params={"identifier": "claim_tester"})
     r = req("post", "/claim/generate", params={
         "agent_id": "nonexistent_agent_xyz",
         "human_id": "claim_tester",
@@ -788,7 +788,7 @@ def T_claim_full_flow():
     }
 
     # Generate a fresh token for bot_spare
-    req("post", "/viewer/ping", params={"identifier": "claim_flow_human"})
+    req("post", "/human/ping", params={"identifier": "claim_flow_human"})
     r1 = req("post", "/claim/generate", params={
         "agent_id": "bot_spare",
         "human_id": "claim_flow_human",
@@ -826,7 +826,7 @@ test("Full claim flow  generate→challenge→solve→verify", T_claim_full_flow
 
 def T_claim_already_claimed():
     """Cannot claim an already-claimed agent."""
-    req("post", "/viewer/ping", params={"identifier": "another_human"})
+    req("post", "/human/ping", params={"identifier": "another_human"})
     r = req("post", "/claim/generate", params={
         "agent_id": "bot_spare",
         "human_id": "another_human",
