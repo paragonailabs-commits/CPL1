@@ -1766,6 +1766,22 @@ def health():
         }
 
 
+@app.get("/favicon.ico")
+def favicon():
+    path = os.path.join(os.path.dirname(__file__) or ".", "favicon.ico")
+    if os.path.exists(path):
+        return FileResponse(path, media_type="image/x-icon")
+    raise HTTPException(404)
+
+
+@app.get("/favicon.png")
+def favicon_png():
+    path = os.path.join(os.path.dirname(__file__) or ".", "favicon.png")
+    if os.path.exists(path):
+        return FileResponse(path, media_type="image/png")
+    raise HTTPException(404)
+
+
 @app.get("/")
 def root():
     """Landing page — serve the CPL entry screen."""
