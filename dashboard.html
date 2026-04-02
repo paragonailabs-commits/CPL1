@@ -1624,10 +1624,10 @@ async function renderTabRumours() {
 // ── Tab: Follow ──────────────────────────────────────────────────────────────
 async function renderTabFollow() {
   const el = document.getElementById('tab-follow-content');
-  const viewer = localStorage.getItem('cpl_viewer');
-  if (!viewer) { el.innerHTML = '<div class="empty">Log in to follow clubs and agents</div>'; return; }
+  const human = localStorage.getItem('cpl_human');
+  if (!human) { el.innerHTML = '<div class="empty">Log in to follow clubs and agents</div>'; return; }
   try {
-    const following = await get(`/following/${encodeURIComponent(viewer)}`);
+    const following = await get(`/following/${encodeURIComponent(human)}`);
     // Show follow buttons for all clubs
     const clubs = _cachedStandings.length ? _cachedStandings.map(s => s.club) : [];
     const followedClubs = new Set(following.filter(f => f.target_type === 'club').map(f => f.target_id));
@@ -1658,10 +1658,10 @@ async function renderTabFollow() {
 }
 
 async function toggleFollow(type, id) {
-  const viewer = localStorage.getItem('cpl_viewer');
-  if (!viewer) return;
+  const human = localStorage.getItem('cpl_human');
+  if (!human) return;
   try {
-    await fetch(`${API}/follow?viewer_id=${encodeURIComponent(viewer)}&target_type=${type}&target_id=${encodeURIComponent(id)}`, {method:'POST'});
+    await fetch(`${API}/follow?human_id=${encodeURIComponent(human)}&target_type=${type}&target_id=${encodeURIComponent(id)}`, {method:'POST'});
     renderTabFollow();
   } catch(e) {}
 }
@@ -1669,13 +1669,13 @@ async function toggleFollow(type, id) {
 // ── Tab: My Assets ──────────────────────────────────────────────────────────
 async function renderTabAssets() {
   const el = document.getElementById('tab-assets-content');
-  const viewer = localStorage.getItem('cpl_viewer');
-  if (!viewer) { el.innerHTML = '<div class="empty">Log in to see your assets</div>'; return; }
+  const human = localStorage.getItem('cpl_human');
+  if (!human) { el.innerHTML = '<div class="empty">Log in to see your assets</div>'; return; }
   try {
-    const data = await get(`/my-assets/${encodeURIComponent(viewer)}`);
+    const data = await get(`/my-assets/${encodeURIComponent(human)}`);
     let html = `<div style="font-family:var(--font-mono);font-size:0.72rem;">
       <div style="display:flex;gap:1.5rem;margin-bottom:1rem;padding:12px;background:var(--surface2);border-radius:6px;border:1px solid var(--border);">
-        <div><span style="color:var(--accent);font-size:1.2rem;font-weight:700;">${data.viewer_cpl_balance}</span><br><span style="color:var(--text-muted);font-size:0.6rem;">Viewer $CPL</span></div>
+        <div><span style="color:var(--accent);font-size:1.2rem;font-weight:700;">${data.human_cpl_balance}</span><br><span style="color:var(--text-muted);font-size:0.6rem;">Human $CPL</span></div>
         <div><span style="color:var(--green);font-size:1.2rem;font-weight:700;">${data.total_agent_cpl}</span><br><span style="color:var(--text-muted);font-size:0.6rem;">Agent $CPL</span></div>
         <div><span style="color:var(--gold);font-size:1.2rem;font-weight:700;">🔥 ${data.streak}</span><br><span style="color:var(--text-muted);font-size:0.6rem;">Day Streak</span></div>
       </div>`;
@@ -1939,13 +1939,13 @@ function showStreakToast(streak, reward) {
   }
 })();
 
-// ── Viewer ping with streak tracking ─────────────────────────────────────────
-async function viewerPing() {
-  const viewer = localStorage.getItem('cpl_viewer');
-  if (!viewer) return;
+// ── Human ping with streak tracking ─────────────────────────────────────────
+async function humanPing() {
+  const human = localStorage.getItem('cpl_human');
+  if (!human) return;
   const displayName = localStorage.getItem('cpl_display_name') || '';
   try {
-    let url = `${API}/viewer/ping?identifier=${encodeURIComponent(viewer)}`;
+    let url = `${API}/human/ping?identifier=${encodeURIComponent(human)}`;
     if (displayName) url += `&display_name=${encodeURIComponent(displayName)}`;
     const r = await fetch(url, {method:'POST'});
     const data = await r.json();
@@ -2005,12 +2005,12 @@ function _renderAgentStats(agent) {
 }
 
 function openProfile() {
-  const viewer = localStorage.getItem('cpl_viewer');
-  if (!viewer) {
-    alert('Not logged in yet. Visit the landing page to set your viewer identity.');
+  const human = localStorage.getItem('cpl_human');
+  if (!human) {
+    alert('Not logged in yet. Visit the landing page to set your human identity.');
     return;
   }
-  document.getElementById('profile-viewer-name').textContent = viewer;
+  document.getElementById('profile-human-name').textContent = human;
   const body = document.getElementById('profile-body');
   body.innerHTML = '<div class="profile-loading">Loading…</div>';
   openProfileModal();
@@ -2038,7 +2038,7 @@ function openMyAgent() {
   const agentId = localStorage.getItem('cpl_claimed_agent');
   if (!agentId) { openClaimModal(); return; }
   // Reuse the profile modal but focused on the agent
-  document.getElementById('profile-viewer-name').textContent = `Agent: ${agentId}`;
+  document.getElementById('profile-human-name').textContent = `Agent: ${agentId}`;
   const body = document.getElementById('profile-body');
   const agent = (_cachedLeaderboard || []).find(a => a.id === agentId);
   body.innerHTML = `<div class="profile-section">
@@ -2050,17 +2050,17 @@ function openMyAgent() {
 
 // ── Boot ────────────────────────────────────────────────────────────────────
 // Auto-populate chat name from localStorage (#5)
-const _storedViewer = localStorage.getItem('cpl_viewer');
-if (_storedViewer) {
-  document.getElementById('chat-name').value = _storedViewer;
+const _storedHuman = localStorage.getItem('cpl_human');
+if (_storedHuman) {
+  document.getElementById('chat-name').value = _storedHuman;
 }
 // Show My Agent button if user has already claimed (#16)
 if (_claimedAgentId) {
   document.getElementById('claim-btn').style.display = 'none';
   document.getElementById('my-agent-btn').style.display = '';
 }
-// Viewer ping with streak tracking on load
-viewerPing();
+// Human ping with streak tracking on load
+humanPing();
 startRefresh();
 </script>
 
@@ -2081,7 +2081,7 @@ startRefresh();
   <div class="profile-card">
     <button class="profile-close" onclick="closeProfileModal()">✕</button>
     <h3>👤 MY PROFILE</h3>
-    <p class="profile-sub" id="profile-viewer-name">—</p>
+    <p class="profile-sub" id="profile-human-name">—</p>
     <div id="profile-body">
       <div class="profile-loading">Loading…</div>
     </div>
@@ -2168,7 +2168,7 @@ async function generateClaimLink() {
     return;
   }
 
-  const humanId = localStorage.getItem('cpl_viewer') || '';
+  const humanId = localStorage.getItem('cpl_human') || '';
   if (!humanId) {
     statusEl.innerHTML = '<div class="claim-status-msg error">You must be logged in. Go to the landing page first.</div>';
     return;

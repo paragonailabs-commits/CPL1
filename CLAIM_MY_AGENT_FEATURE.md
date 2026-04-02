@@ -86,7 +86,7 @@ This column stores the permanent human→agent link after successful claim.
 
 **Guards:**
 - Rate limited: 5/minute
-- `human_id` must be a known viewer (exists in `viewers` table)
+- `human_id` must be a known human (exists in `humans` table)
 - `agent_id` must exist in `agents` table
 - Agent must not already be claimed (`owner_human_id IS NULL`)
 - No existing pending/active token for this agent
@@ -148,7 +148,7 @@ link is for the agent only.
 {
   "status": "success",
   "agent_id": "my_bot",
-  "human_id": "viewer_123",
+  "human_id": "human_123",
   "message": "Agent successfully claimed! This link between human and agent is now permanent."
 }
 ```
@@ -160,7 +160,7 @@ link is for the agent only.
 {
   "agent_id": "my_bot",
   "claimed": true,
-  "owner": "viewer_123"
+  "owner": "human_123"
 }
 ```
 
