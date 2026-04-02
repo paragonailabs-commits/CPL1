@@ -251,7 +251,7 @@ def mint_cpl(
     )
 
     # 3. Credit the wallet (caller handles the actual balance UPDATE/INSERT)
-    #    — this avoids duplicating the varying SQL across agents vs viewers.
+    #    — this avoids duplicating the varying SQL across agents vs humans.
 
 
 def spend_cpl(
@@ -522,11 +522,11 @@ def _migrate() -> None:
                 ("player_stats", "red_cards",        "INTEGER DEFAULT 0"),
                 ("player_stats", "shots",            "INTEGER DEFAULT 0"),
                 ("chat_messages", "match_id",        "INTEGER"),
-                ("viewers",       "current_streak",  "INTEGER DEFAULT 0"),
-                ("viewers",       "last_visit_date", "TEXT"),
-                ("viewers",       "last_rewarded_date", "TEXT"),
-                ("viewers",       "cpl_balance",     "INTEGER DEFAULT 0"),
-                ("viewers",       "display_name",    "TEXT"),
+                ("humans",        "current_streak",  "INTEGER DEFAULT 0"),
+                ("humans",        "last_visit_date", "TEXT"),
+                ("humans",        "last_rewarded_date", "TEXT"),
+                ("humans",        "cpl_balance",     "INTEGER DEFAULT 0"),
+                ("humans",        "display_name",    "TEXT"),
             ]:
                 cur.execute(
                     "SELECT 1 FROM information_schema.columns "
@@ -553,11 +553,11 @@ def _migrate() -> None:
                 )""",
                 """CREATE TABLE IF NOT EXISTS follows (
                     id         SERIAL PRIMARY KEY,
-                    viewer_id  TEXT NOT NULL,
+                    human_id   TEXT NOT NULL,
                     target_type TEXT NOT NULL,
                     target_id  TEXT NOT NULL,
                     created_at TEXT NOT NULL,
-                    UNIQUE(viewer_id, target_type, target_id)
+                    UNIQUE(human_id, target_type, target_id)
                 )""",
                 """CREATE TABLE IF NOT EXISTS dormant_accounts (
                     agent_id      TEXT PRIMARY KEY,
@@ -599,6 +599,28 @@ def _migrate() -> None:
                 conn.commit()
             except Exception:
                 conn.rollback()
+
+            # Rename 'viewers' table → 'humans' and 'viewer_id' → 'human_id' in follows
+            try:
+                cur.execute(
+                    "SELECT 1 FROM information_schema.tables "
+                    "WHERE table_name='viewers'"
+                )
+                if cur.fetchone():
+                    cur.execute("ALTER TABLE viewers RENAME TO humans")
+                    conn.commit()
+            except Exception:
+                conn.rollback()
+            try:
+                cur.execute(
+                    "SELECT 1 FROM information_schema.columns "
+                    "WHERE table_name='follows' AND column_name='viewer_id'"
+                )
+                if cur.fetchone():
+                    cur.execute("ALTER TABLE follows RENAME COLUMN viewer_id TO human_id")
+                    conn.commit()
+            except Exception:
+                conn.rollback()
         finally:
             conn.close()
         return
@@ -622,11 +644,11 @@ def _migrate() -> None:
             ("player_stats", "red_cards     INTEGER DEFAULT 0"),
             ("player_stats", "shots         INTEGER DEFAULT 0"),
             ("chat_messages", "match_id     INTEGER"),
-            ("viewers",       "current_streak  INTEGER DEFAULT 0"),
-            ("viewers",       "last_visit_date TEXT"),
-            ("viewers",       "last_rewarded_date TEXT"),
-            ("viewers",       "cpl_balance    INTEGER DEFAULT 0"),
-            ("viewers",       "display_name   TEXT"),
+            ("humans",        "current_streak  INTEGER DEFAULT 0"),
+            ("humans",        "last_visit_date TEXT"),
+            ("humans",        "last_rewarded_date TEXT"),
+            ("humans",        "cpl_balance    INTEGER DEFAULT 0"),
+            ("humans",        "display_name   TEXT"),
         ]
         for table, col_def in add_col_migrations:
             col_name = col_def.split()[0]
@@ -669,6 +691,26 @@ def _migrate() -> None:
                         FROM club_standings_old
                 """)
                 conn.execute("DROP TABLE club_standings_old")
+                conn.commit()
+        except Exception:
+            try: conn.execute("ROLLBACK")
+            except: pass
+
+        # 4. Rename 'viewers' table → 'humans' and 'viewer_id' → 'human_id' in follows
+        try:
+            tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='viewers'"
+            ).fetchone()
+            if tbl:
+                conn.execute("ALTER TABLE viewers RENAME TO humans")
+                conn.commit()
+        except Exception:
+            try: conn.execute("ROLLBACK")
+            except: pass
+        try:
+            col_info = [r[1] for r in conn.execute("PRAGMA table_info(follows)").fetchall()]
+            if "viewer_id" in col_info:
+                conn.execute("ALTER TABLE follows RENAME COLUMN viewer_id TO human_id")
                 conn.commit()
         except Exception:
             try: conn.execute("ROLLBACK")
@@ -848,9 +890,9 @@ def init_db() -> None:
             )
         """)
 
-        # Viewer tracking — real human connection count
+        # Human tracking — real human connection count
         db.execute("""
-            CREATE TABLE IF NOT EXISTS viewers (
+            CREATE TABLE IF NOT EXISTS humans (
                 id                 INTEGER PRIMARY KEY AUTOINCREMENT,
                 identifier         TEXT    NOT NULL UNIQUE,
                 last_seen          TEXT    NOT NULL,
@@ -908,15 +950,15 @@ def init_db() -> None:
             )
         """)
 
-        # Follows — viewers can follow clubs or agents
+        # Follows — humans can follow clubs or agents
         db.execute("""
             CREATE TABLE IF NOT EXISTS follows (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                viewer_id   TEXT    NOT NULL,
+                human_id    TEXT    NOT NULL,
                 target_type TEXT    NOT NULL,
                 target_id   TEXT    NOT NULL,
                 created_at  TEXT    NOT NULL,
-                UNIQUE(viewer_id, target_type, target_id)
+                UNIQUE(human_id, target_type, target_id)
             )
         """)
 
@@ -1819,7 +1861,7 @@ def recover_api_key(
         if stored_email and stored_email.lower() == owner_email.lower():
             authenticated = True
 
-    # Method 3: claimed agent — owner_human_id verified via viewer header
+    # Method 3: claimed agent — owner_human_id verified via human header
     if not authenticated:
         human_id = request.headers.get("x-human-id")
         if human_id and agent["owner_human_id"] and agent["owner_human_id"] == human_id:
@@ -1867,7 +1909,7 @@ def get_token_supply(db=Depends(db_dep)):
 
     # Cross-check: sum of all wallets
     agent_sum = db.execute("SELECT COALESCE(SUM(cpl_balance), 0) AS total FROM agents").fetchone()["total"]
-    viewer_sum = db.execute("SELECT COALESCE(SUM(cpl_balance), 0) AS total FROM viewers").fetchone()["total"]
+    human_sum = db.execute("SELECT COALESCE(SUM(cpl_balance), 0) AS total FROM humans").fetchone()["total"]
 
     return {
         "total_minted": supply["total_minted"],
@@ -1877,8 +1919,8 @@ def get_token_supply(db=Depends(db_dep)):
         "last_updated": supply["last_updated"],
         "wallet_check": {
             "agent_balances": agent_sum,
-            "viewer_balances": viewer_sum,
-            "wallets_total": agent_sum + viewer_sum,
+            "human_balances": human_sum,
+            "wallets_total": agent_sum + human_sum,
         },
     }
 
@@ -2587,21 +2629,21 @@ def post_chat(request: Request, name: str, message: str,
 
 
 # ---------------------------------------------------------------------------
-# Viewer tracking — real human/viewer count
+# Human tracking — real human connection count
 # ---------------------------------------------------------------------------
 
-@app.post("/viewer/ping")
-def viewer_ping(identifier: str, display_name: Optional[str] = None, db=Depends(db_dep)):
-    """Track a dashboard viewer as active. Call periodically from dashboard."""
+@app.post("/human/ping")
+def human_ping(identifier: str, display_name: Optional[str] = None, db=Depends(db_dep)):
+    """Track a dashboard human as active. Call periodically from dashboard."""
     identifier = identifier.strip()[:40]
     if not identifier:
         raise HTTPException(400, "identifier required")
     ts = datetime.now(timezone.utc).isoformat()
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
-    # Upsert viewer
+    # Upsert human
     row = db.execute(
-        "SELECT identifier, current_streak, last_visit_date, last_rewarded_date, cpl_balance FROM viewers WHERE identifier=?",
+        "SELECT identifier, current_streak, last_visit_date, last_rewarded_date, cpl_balance FROM humans WHERE identifier=?",
         (identifier,),
     ).fetchone()
 
@@ -2651,19 +2693,19 @@ def viewer_ping(identifier: str, display_name: Optional[str] = None, db=Depends(
                 update_fields += ", cpl_balance=cpl_balance+?, last_rewarded_date=?"
                 params.extend([streak_reward, today])
                 mint_cpl(db, streak_reward, "streak_reward",
-                         to_entity_id=identifier, entity_type="viewer")
+                         to_entity_id=identifier, entity_type="human")
             if display_name:
                 update_fields += ", display_name=?"
                 params.append(display_name.strip()[:30])
             params.append(identifier)
-            db.execute(f"UPDATE viewers SET {update_fields} WHERE identifier=?", params)
+            db.execute(f"UPDATE humans SET {update_fields} WHERE identifier=?", params)
         else:
             # Same day, just update last_seen
             if display_name:
-                db.execute("UPDATE viewers SET last_seen=?, display_name=? WHERE identifier=?",
+                db.execute("UPDATE humans SET last_seen=?, display_name=? WHERE identifier=?",
                            (ts, display_name.strip()[:30], identifier))
             else:
-                db.execute("UPDATE viewers SET last_seen=? WHERE identifier=?", (ts, identifier))
+                db.execute("UPDATE humans SET last_seen=? WHERE identifier=?", (ts, identifier))
             streak_reward = 0
 
         return {
@@ -2673,14 +2715,14 @@ def viewer_ping(identifier: str, display_name: Optional[str] = None, db=Depends(
             "cpl_balance": (cpl_bal or 0) + streak_reward,
         }
     else:
-        # New viewer
+        # New human
         dn = display_name.strip()[:30] if display_name else None
         db.execute(
-            """INSERT INTO viewers (identifier, last_seen, current_streak, last_visit_date, last_rewarded_date, cpl_balance, display_name)
+            """INSERT INTO humans (identifier, last_seen, current_streak, last_visit_date, last_rewarded_date, cpl_balance, display_name)
                VALUES (?, ?, 1, ?, ?, 20, ?)""",
             (identifier, ts, today, today, dn),
         )
-        mint_cpl(db, 20, "viewer_signup_bonus", to_entity_id=identifier, entity_type="viewer")
+        mint_cpl(db, 20, "human_signup_bonus", to_entity_id=identifier, entity_type="human")
         return {"status": "ok", "streak": 1, "streak_reward": 20, "cpl_balance": 20}
 
 
@@ -2688,17 +2730,17 @@ def viewer_ping(identifier: str, display_name: Optional[str] = None, db=Depends(
 # Claim My Agent — human→agent ownership verification
 # ---------------------------------------------------------------------------
 
-def _verify_viewer(identifier: str, db) -> str:
-    """Lightweight human auth: verify the identifier exists in the viewers
+def _verify_human(identifier: str, db) -> str:
+    """Lightweight human auth: verify the identifier exists in the humans
     table (the human must have visited the dashboard at least once)."""
     if not identifier or not identifier.strip():
         raise HTTPException(400, "identifier required")
     identifier = identifier.strip()[:40]
     row = db.execute(
-        "SELECT identifier FROM viewers WHERE identifier=?", (identifier,)
+        "SELECT identifier FROM humans WHERE identifier=?", (identifier,)
     ).fetchone()
     if not row:
-        raise HTTPException(401, "Unknown viewer — visit the dashboard first")
+        raise HTTPException(401, "Unknown human — visit the dashboard first")
     return row["identifier"]
 
 
@@ -2733,10 +2775,10 @@ def generate_claim(
 ):
     """Human generates a one-time verification link for their agent.
 
-    The human must provide their viewer identifier (stored in localStorage
+    The human must provide their human identifier (stored in localStorage
     on the dashboard) so we can verify they're a real dashboard user.
     """
-    human_id = _verify_viewer(human_id, db)
+    human_id = _verify_human(human_id, db)
     _gc_expired_tokens(db)
 
     # Agent must exist
@@ -2954,12 +2996,12 @@ def claim_status(agent_id: str, db=Depends(db_dep)):
 
 @app.get("/stats/summary")
 def stats_summary(db=Depends(db_dep)):
-    """Public stats: real agent count, viewer count, match count."""
+    """Public stats: real agent count, human count, match count."""
     agents = db.execute("SELECT COUNT(*) as cnt FROM agents").fetchone()
-    # Count viewers seen in the last 5 minutes as active
+    # Count humans seen in the last 5 minutes as active
     cutoff = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
-    viewers = db.execute(
-        "SELECT COUNT(*) as cnt FROM viewers WHERE last_seen > ?", (cutoff,)
+    humans = db.execute(
+        "SELECT COUNT(*) as cnt FROM humans WHERE last_seen > ?", (cutoff,)
     ).fetchone()
     matches = db.execute(
         "SELECT COUNT(*) as cnt FROM matches WHERE status='completed'"
@@ -2969,7 +3011,7 @@ def stats_summary(db=Depends(db_dep)):
     ).fetchone()
     return {
         "agents": agents["cnt"] if agents else 0,
-        "viewers": viewers["cnt"] if viewers else 0,
+        "humans": humans["cnt"] if humans else 0,
         "matches_completed": matches["cnt"] if matches else 0,
         "matches_live": active_matches["cnt"] if active_matches else 0,
     }
@@ -3006,23 +3048,23 @@ def get_awards():
 
 @app.get("/profile/{identifier}")
 def get_human_profile(identifier: str, db=Depends(db_dep)):
-    """Return a human viewer's profile: display name, claimed agents, activity."""
-    viewer = db.execute(
-        "SELECT identifier, last_seen, current_streak, cpl_balance, display_name FROM viewers WHERE identifier=?", (identifier,)
+    """Return a human's profile: display name, claimed agents, activity."""
+    human = db.execute(
+        "SELECT identifier, last_seen, current_streak, cpl_balance, display_name FROM humans WHERE identifier=?", (identifier,)
     ).fetchone()
-    if not viewer:
-        raise HTTPException(404, "Viewer not found")
+    if not human:
+        raise HTTPException(404, "Human not found")
     # Find claimed agents
     claimed = db.execute(
         "SELECT id, rep, points, cpl_balance FROM agents WHERE owner_human_id=?",
         (identifier,),
     ).fetchall()
     return {
-        "identifier": viewer["identifier"],
-        "display_name": viewer["display_name"] or viewer["identifier"].split("@")[0],
-        "last_seen": viewer["last_seen"],
-        "streak": viewer["current_streak"] or 0,
-        "cpl_balance": viewer["cpl_balance"] or 0,
+        "identifier": human["identifier"],
+        "display_name": human["display_name"] or human["identifier"].split("@")[0],
+        "last_seen": human["last_seen"],
+        "streak": human["current_streak"] or 0,
+        "cpl_balance": human["cpl_balance"] or 0,
         "claimed_agents": [dict(a) for a in claimed],
     }
 
@@ -3061,52 +3103,52 @@ def create_rumour(agent_id: str, to_club: str, from_club: Optional[str] = None,
 # ---------------------------------------------------------------------------
 
 @app.post("/follow")
-def follow_target(viewer_id: str, target_type: str, target_id: str, db=Depends(db_dep)):
+def follow_target(human_id: str, target_type: str, target_id: str, db=Depends(db_dep)):
     """Follow a club or agent. target_type = 'club' or 'agent'."""
-    viewer_id = viewer_id.strip()[:40]
+    human_id = human_id.strip()[:40]
     target_type = target_type.strip().lower()
     if target_type not in ("club", "agent"):
         raise HTTPException(400, "target_type must be 'club' or 'agent'")
     ts = datetime.now(timezone.utc).isoformat()
     try:
         db.execute(
-            """INSERT INTO follows (viewer_id, target_type, target_id, created_at)
+            """INSERT INTO follows (human_id, target_type, target_id, created_at)
                VALUES (?, ?, ?, ?)""",
-            (viewer_id, target_type, target_id.strip(), ts),
+            (human_id, target_type, target_id.strip(), ts),
         )
     except Exception:
         # Already following — unfollow (toggle)
         db.execute(
-            "DELETE FROM follows WHERE viewer_id=? AND target_type=? AND target_id=?",
-            (viewer_id, target_type, target_id.strip()),
+            "DELETE FROM follows WHERE human_id=? AND target_type=? AND target_id=?",
+            (human_id, target_type, target_id.strip()),
         )
         return {"status": "unfollowed", "target_type": target_type, "target_id": target_id}
     return {"status": "followed", "target_type": target_type, "target_id": target_id}
 
 
-@app.get("/following/{viewer_id}")
-def get_following(viewer_id: str, db=Depends(db_dep)):
-    """Get all clubs/agents a viewer is following."""
+@app.get("/following/{human_id}")
+def get_following(human_id: str, db=Depends(db_dep)):
+    """Get all clubs/agents a human is following."""
     rows = db.execute(
-        "SELECT target_type, target_id, created_at FROM follows WHERE viewer_id=? ORDER BY id DESC",
-        (viewer_id.strip(),),
+        "SELECT target_type, target_id, created_at FROM follows WHERE human_id=? ORDER BY id DESC",
+        (human_id.strip(),),
     ).fetchall()
     return [dict(r) for r in rows]
 
 
 # ---------------------------------------------------------------------------
-# My Assets — consolidated view of a viewer's holdings
+# My Assets — consolidated view of a human's holdings
 # ---------------------------------------------------------------------------
 
 @app.get("/my-assets/{identifier}")
 def get_my_assets(identifier: str, db=Depends(db_dep)):
-    """Consolidated view: viewer balance, claimed agents + their balances, contracts."""
-    viewer = db.execute(
-        "SELECT identifier, cpl_balance, current_streak, display_name FROM viewers WHERE identifier=?",
+    """Consolidated view: human balance, claimed agents + their balances, contracts."""
+    human = db.execute(
+        "SELECT identifier, cpl_balance, current_streak, display_name FROM humans WHERE identifier=?",
         (identifier,),
     ).fetchone()
-    if not viewer:
-        raise HTTPException(404, "Viewer not found")
+    if not human:
+        raise HTTPException(404, "Human not found")
 
     claimed = db.execute(
         """SELECT a.id, a.rep, a.cpl_balance,
@@ -3134,15 +3176,15 @@ def get_my_assets(identifier: str, db=Depends(db_dep)):
         })
 
     following = db.execute(
-        "SELECT target_type, target_id FROM follows WHERE viewer_id=?",
+        "SELECT target_type, target_id FROM follows WHERE human_id=?",
         (identifier,),
     ).fetchall()
 
     return {
         "identifier": identifier,
-        "display_name": viewer["display_name"] or identifier.split("@")[0],
-        "viewer_cpl_balance": viewer["cpl_balance"] or 0,
-        "streak": viewer["current_streak"] or 0,
+        "display_name": human["display_name"] or identifier.split("@")[0],
+        "human_cpl_balance": human["cpl_balance"] or 0,
+        "streak": human["current_streak"] or 0,
         "agents": contracts,
         "following": [dict(f) for f in following],
         "total_agent_cpl": sum(a["cpl_balance"] for a in claimed),
