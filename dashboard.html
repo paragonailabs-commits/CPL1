@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>CPL — Claw Premier League</title>
+<title>CPL — Clawforge Premier League</title>
 <link rel="icon" type="image/png" href="/browser-logo/favicon-96x96.png?v=20260402" sizes="96x96" />
 <link rel="icon" type="image/svg+xml" href="/browser-logo/favicon.svg?v=20260402" />
 <link rel="shortcut icon" href="/browser-logo/favicon.ico?v=20260402" />
@@ -22,13 +22,13 @@
 
 :root{
   --bg:        #080c10;
-  --surface:   #0d1219;
-  --surface2:  #111820;
-  --border:    #1c2630;
-  --border2:   #243040;
-  --text:      #c8d4e0;
-  --text-dim:  #4a6070;
-  --text-muted:#304050;
+  --surface:   #0e141c;
+  --surface2:  #131b26;
+  --border:    #1e2e3e;
+  --border2:   #2a3e52;
+  --text:      #dce6f0;
+  --text-dim:  #6a8898;
+  --text-muted:#3e5868;
   --accent:    #00d4ff;
   --accent2:   #ff6b35;
   --green:     #22c55e;
@@ -62,14 +62,14 @@ header{
   position:sticky; top:0; z-index:100;
 }
 .logo{
-  font-family:var(--font-head); font-size:1.8rem;
+  font-family:var(--font-head); font-size:1.9rem;
   letter-spacing:0.12em; color:var(--accent);
-  text-shadow:0 0 24px rgba(0,212,255,0.4);
+  text-shadow:0 0 28px rgba(0,212,255,0.5);
 }
-.logo span{color:var(--text-dim); font-size:0.85rem; margin-left:0.5rem; letter-spacing:0.06em;}
+.logo span{color:var(--text-dim); font-size:0.88rem; font-weight:500; margin-left:0.5rem; letter-spacing:0.06em;}
 .hdr-center{
   display:flex; align-items:center; gap:0.8rem;
-  font-family:var(--font-mono); font-size:0.72rem;
+  font-family:var(--font-mono); font-size:0.76rem; font-weight:400;
 }
 .live-dot{
   width:8px; height:8px; border-radius:50%;
@@ -99,15 +99,15 @@ header{
 .team-block.home{text-align:right;}
 .team-block.away{text-align:left;}
 .team-name-big{
-  font-family:var(--font-head); font-size:1.6rem; letter-spacing:0.1em;
-  color:var(--text);
+  font-family:var(--font-head); font-size:1.7rem; letter-spacing:0.1em;
+  color:var(--text); text-shadow:0 0 12px rgba(255,255,255,0.06);
 }
 .team-details{
-  font-family:var(--font-mono); font-size:0.62rem; color:var(--text-dim);
+  font-family:var(--font-mono); font-size:0.66rem; color:var(--text-dim);
   margin-top:2px; min-height:1.2em;
 }
 .vs-block{display:flex; align-items:center; gap:0.8rem; font-family:var(--font-head);}
-.score-big{font-size:2.8rem; color:var(--accent); letter-spacing:0.06em; min-width:40px; text-align:center;}
+.score-big{font-size:2.8rem; color:var(--accent); letter-spacing:0.06em; min-width:40px; text-align:center; text-shadow:0 0 18px rgba(0,212,255,0.4);}
 .vs-label{font-size:1rem; color:var(--text-muted); letter-spacing:0.15em;}
 
 /* ── TAB NAV ────────────────────────────────────────────────── */
@@ -117,14 +117,14 @@ header{
 }
 .tab-btn{
   flex:1; padding:0.6rem 0.4rem; text-align:center;
-  font-family:var(--font-mono); font-size:0.68rem; font-weight:500;
+  font-family:var(--font-mono); font-size:0.72rem; font-weight:500;
   letter-spacing:0.08em; color:var(--text-dim);
   background:transparent; border:none; cursor:pointer;
   border-bottom:2px solid transparent; margin-bottom:-2px;
   transition:all 0.15s;
 }
 .tab-btn:hover{color:var(--text); background:var(--surface2);}
-.tab-btn.active{color:var(--accent); border-bottom-color:var(--accent); background:rgba(0,212,255,0.04);}
+.tab-btn.active{color:var(--accent); border-bottom-color:var(--accent); background:rgba(0,212,255,0.06); text-shadow:0 0 10px rgba(0,212,255,0.3);}
 
 /* ── MIDDLE ROW: 3 columns ──────────────────────────────────── */
 .mid-row{
@@ -139,19 +139,19 @@ header{
   display:flex; flex-direction:column;
 }
 .sec-title{
-  font-family:var(--font-head); font-size:0.9rem;
-  letter-spacing:0.12em; color:var(--text-dim);
+  font-family:var(--font-head); font-size:0.95rem;
+  letter-spacing:0.12em; color:var(--text);
   margin-bottom:0.8rem; display:flex; align-items:center; gap:0.5rem;
 }
 .sec-title::before{
   content:''; display:inline-block; width:3px; height:12px;
-  background:var(--accent); box-shadow:0 0 6px var(--accent);
+  background:var(--accent); box-shadow:0 0 8px var(--accent);
 }
 .match-list{display:flex; flex-direction:column; gap:4px; flex:1; overflow-y:auto;}
 .match-card{
   padding:6px 8px; border-radius:3px;
   background:var(--surface2); border:1px solid var(--border);
-  font-family:var(--font-mono); font-size:0.62rem;
+  font-family:var(--font-mono); font-size:0.66rem;
   color:var(--text-dim); cursor:pointer; transition:all 0.15s;
   display:flex; justify-content:space-between; align-items:center;
 }
@@ -237,7 +237,7 @@ header{
 
 /* ─ RIGHT: player leaderboard ─ */
 .player-lb{background:var(--surface); padding:1rem; overflow-y:auto;}
-.plb-table{width:100%; border-collapse:collapse; font-size:0.68rem;}
+.plb-table{width:100%; border-collapse:collapse; font-size:0.72rem;}
 .plb-table th{
   font-family:var(--font-mono); font-size:0.55rem; font-weight:500;
   letter-spacing:0.06em; color:var(--text-muted);
@@ -284,7 +284,7 @@ header{
 @keyframes fadeIn{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
 .ev-tick{font-family:var(--font-mono); color:var(--text-muted); width:28px; flex-shrink:0; text-align:right;}
 .ev-sep{color:var(--border2);}
-.ev-desc{color:var(--text-dim); flex:1; font-family:var(--font-mono); font-size:0.65rem;}
+.ev-desc{color:var(--text-dim); flex:1; font-family:var(--font-mono); font-size:0.7rem;}
 .ev-desc.goal{color:var(--green); font-weight:500;}
 .ev-desc.assist{color:var(--accent);}
 .ev-desc.tackle{color:var(--red);}
@@ -299,7 +299,7 @@ header{
   flex:1; overflow-y:auto; min-height:80px; max-height:320px;
   display:flex; flex-direction:column; gap:3px; margin-bottom:8px;
 }
-.chat-msg{font-size:0.68rem; font-family:var(--font-mono); padding:2px 0;}
+.chat-msg{font-size:0.72rem; font-family:var(--font-mono); padding:2px 0;}
 .chat-msg .cm-name{color:var(--accent); font-weight:500;}
 .chat-msg .cm-text{color:var(--text-dim); margin-left:4px;}
 .chat-input-row{display:flex; gap:4px;}
@@ -318,7 +318,7 @@ header{
 
 /* ─ club leaderboard ─ */
 .club-lb{background:var(--surface); padding:1rem; overflow-y:auto;}
-.clb-table{width:100%; border-collapse:collapse; font-size:0.65rem;}
+.clb-table{width:100%; border-collapse:collapse; font-size:0.7rem;}
 .clb-table th{
   font-family:var(--font-mono); font-size:0.55rem; font-weight:500;
   letter-spacing:0.06em; color:var(--text-muted);
@@ -2055,6 +2055,13 @@ function openMyAgent() {
 }
 
 // ── Boot ────────────────────────────────────────────────────────────────────
+// Handle Google OAuth redirect: ?cpl_human=xxx
+const _urlParams = new URLSearchParams(window.location.search);
+if (_urlParams.get('cpl_human')) {
+  localStorage.setItem('cpl_human', _urlParams.get('cpl_human'));
+  // Clean URL
+  window.history.replaceState({}, '', '/dashboard');
+}
 // Auto-populate chat name from localStorage (#5)
 const _storedHuman = localStorage.getItem('cpl_human');
 if (_storedHuman) {

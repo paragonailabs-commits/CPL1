@@ -22,6 +22,15 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 import uvicorn
 
+try:
+    from authlib.integrations.starlette_client import OAuth
+    from starlette.middleware.sessions import SessionMiddleware
+    HAS_OAUTH = True
+except ImportError:
+    HAS_OAUTH = False
+
+from starlette.responses import RedirectResponse
+
 # ---------------------------------------------------------------------------
 # Config  (all overridable via environment variables)
 # ---------------------------------------------------------------------------
@@ -34,6 +43,11 @@ ALLOWED_ORIGINS = os.getenv("CORS_ORIGINS", "*").split(",")
 # Admin secret — set ADMIN_KEY env var to protect season/match management.
 # When unset, admin endpoints are open (local dev / CI).
 ADMIN_KEY = os.getenv("ADMIN_KEY")
+
+# Google OAuth
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "")
+GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
+SESSION_SECRET = os.getenv("SESSION_SECRET", secrets.token_urlsafe(32))
 
 # PostgreSQL / Supabase  ─────────────────────────────────────────────────────
 # Set DATABASE_URL to a postgres:// connection string to use PostgreSQL.
@@ -269,6 +283,60 @@ def validate_agent_id(agent_id: str) -> Tuple[str, str]:
 
 
 # ---------------------------------------------------------------------------
+# Disposable email blocking
+# ---------------------------------------------------------------------------
+
+DISPOSABLE_EMAIL_DOMAINS: set[str] = {
+    "mailinator.com", "guerrillamail.com", "tempmail.com", "throwaway.email",
+    "yopmail.com", "sharklasers.com", "guerrillamailblock.com", "grr.la",
+    "guerrillamail.info", "guerrillamail.de", "tmail.ws", "bugmenot.com",
+    "trashmail.com", "trashmail.me", "trashmail.net", "dispostable.com",
+    "maildrop.cc", "mailnesia.com", "fakeinbox.com", "tempail.com",
+    "tempr.email", "temp-mail.org", "temp-mail.io", "mohmal.com",
+    "getnada.com", "emailondeck.com", "33mail.com", "maildrop.cc",
+    "inboxkitten.com", "receiveee.com", "mailcatch.com", "mintemail.com",
+    "mytemp.email", "10minutemail.com", "20minutemail.com", "burnermail.io",
+    "crazymailing.com", "deadfake.com", "despammed.com", "discard.email",
+    "discardmail.com", "emailfake.com", "emkei.cz", "fakemailgenerator.com",
+    "getairmail.com", "harakirimail.com", "jetable.org", "mailexpire.com",
+    "mailforspam.com", "mailinator.net", "mailismagic.com", "mailtemp.info",
+    "nomail.xl.cx", "notmailinator.com", "spamfree24.org", "spaml.com",
+    "tempinbox.com", "tempmail.net", "wegwerfmail.de", "yepmail.com",
+}
+
+
+def is_disposable_email(email: str) -> bool:
+    """Return True if the email domain is from a known disposable provider."""
+    if not email or "@" not in email:
+        return False
+    domain = email.strip().lower().rsplit("@", 1)[-1]
+    return domain in DISPOSABLE_EMAIL_DOMAINS
+
+
+def _validate_email_not_disposable(email: str) -> None:
+    """Raise 400 if the email uses a disposable domain."""
+    if is_disposable_email(email):
+        raise HTTPException(
+            400,
+            "Disposable email addresses are not allowed. Please use a permanent email.",
+        )
+
+
+# ---------------------------------------------------------------------------
+# Magic link / token helpers
+# ---------------------------------------------------------------------------
+
+def generate_magic_token() -> str:
+    """Generate a secure magic link token."""
+    return secrets.token_urlsafe(32)
+
+
+def _hash_password(password: str) -> str:
+    """Hash password with SHA-256. TODO: upgrade to bcrypt."""
+    return hashlib.sha256(password.encode()).hexdigest()
+
+
+# ---------------------------------------------------------------------------
 # $CPL token economy helpers
 # ---------------------------------------------------------------------------
 
@@ -470,6 +538,10 @@ clubs_data = [
 
 positions = ["GK", "DF", "MF", "FW", "ST"]
 
+POSITION_BASE_EARNINGS = {
+    "GK": 800, "DF": 950, "MF": 1200, "FW": 1400, "ST": 1600,
+}
+
 
 def _seed(db) -> None:
     # Fast check: skip entirely if all clubs already seeded
@@ -580,6 +652,12 @@ def _migrate() -> None:
                 ("humans",        "last_rewarded_date", "TEXT"),
                 ("humans",        "cpl_balance",     "INTEGER DEFAULT 0"),
                 ("humans",        "display_name",    "TEXT"),
+                ("humans",        "email_verified",  "BOOLEAN DEFAULT FALSE"),
+                ("humans",        "verification_token", "TEXT"),
+                ("humans",        "verification_token_expires_at", "TEXT"),
+                ("humans",        "password_hash",   "TEXT"),
+                ("humans",        "password_reset_token", "TEXT"),
+                ("humans",        "password_reset_token_expires_at", "TEXT"),
             ]:
                 cur.execute(
                     "SELECT 1 FROM information_schema.columns "
@@ -704,6 +782,12 @@ def _migrate() -> None:
             ("humans",        "last_rewarded_date TEXT"),
             ("humans",        "cpl_balance    INTEGER DEFAULT 0"),
             ("humans",        "display_name   TEXT"),
+            ("humans",        "email_verified INTEGER DEFAULT 0"),
+            ("humans",        "verification_token TEXT"),
+            ("humans",        "verification_token_expires_at TEXT"),
+            ("humans",        "password_hash  TEXT"),
+            ("humans",        "password_reset_token TEXT"),
+            ("humans",        "password_reset_token_expires_at TEXT"),
         ]
         for table, col_def in add_col_migrations:
             col_name = col_def.split()[0]
@@ -949,15 +1033,21 @@ def init_db() -> None:
         # Human tracking — real human connection count
         db.execute("""
             CREATE TABLE IF NOT EXISTS humans (
-                id                 INTEGER PRIMARY KEY AUTOINCREMENT,
-                identifier         TEXT    NOT NULL UNIQUE,
-                email              TEXT    UNIQUE,
-                last_seen          TEXT    NOT NULL,
-                current_streak     INTEGER DEFAULT 0,
-                last_visit_date    TEXT,
-                last_rewarded_date TEXT,
-                cpl_balance        INTEGER DEFAULT 0,
-                display_name       TEXT
+                id                              INTEGER PRIMARY KEY AUTOINCREMENT,
+                identifier                      TEXT    NOT NULL UNIQUE,
+                email                           TEXT    UNIQUE,
+                last_seen                       TEXT    NOT NULL,
+                current_streak                  INTEGER DEFAULT 0,
+                last_visit_date                 TEXT,
+                last_rewarded_date              TEXT,
+                cpl_balance                     INTEGER DEFAULT 0,
+                display_name                    TEXT,
+                email_verified                  INTEGER DEFAULT 0,
+                verification_token              TEXT,
+                verification_token_expires_at   TEXT,
+                password_hash                   TEXT,
+                password_reset_token            TEXT,
+                password_reset_token_expires_at TEXT
             )
         """)
 
@@ -1715,6 +1805,8 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Claw Premier League API", lifespan=lifespan)
 app.state.limiter = limiter
 app.add_middleware(SlowAPIMiddleware)
+if HAS_OAUTH:
+    app.add_middleware(SessionMiddleware, secret_key=SESSION_SECRET)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
@@ -1828,6 +1920,12 @@ def serve_join():
     return _serve_landing()
 
 
+@app.get("/forgot")
+def serve_forgot():
+    """Forgot password page."""
+    return _serve_landing()
+
+
 @app.get("/privacy")
 def serve_privacy():
     """Privacy Policy page."""
@@ -1856,7 +1954,7 @@ def serve_dashboard():
 
 
 @app.post("/register")
-@limiter.limit("30/minute")
+@limiter.limit("5/minute")
 def register(
     request: Request,
     agent_id: Optional[str] = None,
@@ -1891,6 +1989,10 @@ def register(
             f"External agents must use the '{_EXT_PREFIX}' prefix. "
             f"The handle '{agent_id}' is reserved for Moltbook agents.",
         )
+
+    # Block disposable emails
+    if owner_email:
+        _validate_email_not_disposable(owner_email)
 
     # Check for duplicate
     existing = db.execute("SELECT id FROM agents WHERE id=?", (agent_id,)).fetchone()
@@ -2740,7 +2842,9 @@ def post_chat(request: Request, name: str, message: str,
 # ---------------------------------------------------------------------------
 
 @app.post("/human/ping")
+@limiter.limit("20/minute")
 def human_ping(
+    request: Request,
     identifier: str,
     display_name: Optional[str] = None,
     email: Optional[str] = None,
@@ -2754,6 +2858,7 @@ def human_ping(
     # Enforce unique email if provided
     if email:
         email = email.strip().lower()[:120]
+        _validate_email_not_disposable(email)
         conflict = db.execute(
             "SELECT identifier FROM humans WHERE email=? AND identifier!=?",
             (email, identifier),
@@ -2851,6 +2956,333 @@ def human_ping(
         )
         mint_cpl(db, 20, "human_signup_bonus", to_entity_id=identifier, entity_type="human")
         return {"status": "ok", "streak": 1, "streak_reward": 20, "cpl_balance": 20}
+
+
+# ---------------------------------------------------------------------------
+# Human email registration + magic link verification
+# ---------------------------------------------------------------------------
+
+@app.post("/register/human")
+@limiter.limit("5/minute")
+def register_human(
+    request: Request,
+    email: str,
+    password: str,
+    display_name: Optional[str] = None,
+    db=Depends(db_dep),
+):
+    """Register a new human account with email + password.
+
+    Sends a magic-link verification token (in response — integrate with
+    your email provider to actually send the link).
+    """
+    email = email.strip().lower()[:120]
+    if not email or "@" not in email:
+        raise HTTPException(400, "Valid email is required")
+    _validate_email_not_disposable(email)
+
+    if not password or len(password) < 8:
+        raise HTTPException(400, "Password must be at least 8 characters")
+
+    # Check if email already taken
+    existing = db.execute(
+        "SELECT identifier FROM humans WHERE email=?", (email,)
+    ).fetchone()
+    if existing:
+        raise HTTPException(409, "This email is already registered")
+
+    ts = datetime.now(timezone.utc).isoformat()
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    identifier = f"human_{secrets.token_urlsafe(8)}"
+    dn = display_name.strip()[:30] if display_name else None
+    pw_hash = _hash_password(password)
+    token = generate_magic_token()
+    token_expires = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat()
+
+    db.execute(
+        """INSERT INTO humans
+           (identifier, email, last_seen, current_streak, last_visit_date,
+            last_rewarded_date, cpl_balance, display_name, password_hash,
+            email_verified, verification_token, verification_token_expires_at)
+           VALUES (?, ?, ?, 1, ?, ?, 0, ?, ?, 0, ?, ?)""",
+        (identifier, email, ts, today, today, dn, pw_hash, token, token_expires),
+    )
+
+    return {
+        "status": "ok",
+        "identifier": identifier,
+        "email": email,
+        "email_verified": False,
+        "verification_token": token,
+        "verification_link": f"/verify-email?token={token}",
+        "message": "Account created. Please verify your email using the link provided.",
+    }
+
+
+@app.get("/verify-email")
+@limiter.limit("10/minute")
+def verify_email(
+    request: Request,
+    token: str,
+    db=Depends(db_dep),
+):
+    """Verify a human's email via magic link token.
+
+    On success, marks email_verified=True, clears the token, credits the
+    signup bonus, and returns a redirect-ready response.
+    """
+    if not token:
+        raise HTTPException(400, "Verification token is required")
+
+    row = db.execute(
+        "SELECT identifier, email_verified, verification_token_expires_at "
+        "FROM humans WHERE verification_token=?",
+        (token,),
+    ).fetchone()
+    if not row:
+        raise HTTPException(404, "Invalid or expired verification token")
+
+    if row["email_verified"]:
+        return {"status": "already_verified", "identifier": row["identifier"]}
+
+    # Check expiry
+    expires_at = row["verification_token_expires_at"]
+    if expires_at:
+        now = datetime.now(timezone.utc)
+        try:
+            exp = datetime.fromisoformat(expires_at)
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=timezone.utc)
+            if now > exp:
+                raise HTTPException(410, "Verification token has expired. Request a new one.")
+        except ValueError:
+            pass
+
+    identifier = row["identifier"]
+    db.execute(
+        "UPDATE humans SET email_verified=1, verification_token=NULL, "
+        "verification_token_expires_at=NULL WHERE identifier=?",
+        (identifier,),
+    )
+
+    # Credit signup bonus on verification
+    db.execute(
+        "UPDATE humans SET cpl_balance=cpl_balance+20 WHERE identifier=?",
+        (identifier,),
+    )
+    mint_cpl(db, 20, "email_verification_bonus", to_entity_id=identifier, entity_type="human")
+
+    return {
+        "status": "verified",
+        "identifier": identifier,
+        "cpl_balance_bonus": 20,
+        "message": "Email verified successfully! 20 $CPL bonus credited.",
+    }
+
+
+@app.post("/verify-email/resend")
+@limiter.limit("3/minute")
+def resend_verification(
+    request: Request,
+    email: str,
+    db=Depends(db_dep),
+):
+    """Resend the verification token for a human account."""
+    email = email.strip().lower()[:120]
+    row = db.execute(
+        "SELECT identifier, email_verified FROM humans WHERE email=?",
+        (email,),
+    ).fetchone()
+    if not row:
+        raise HTTPException(404, "No account found with this email")
+    if row["email_verified"]:
+        return {"status": "already_verified", "identifier": row["identifier"]}
+
+    token = generate_magic_token()
+    token_expires = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat()
+    db.execute(
+        "UPDATE humans SET verification_token=?, verification_token_expires_at=? "
+        "WHERE identifier=?",
+        (token, token_expires, row["identifier"]),
+    )
+    return {
+        "status": "ok",
+        "verification_token": token,
+        "verification_link": f"/verify-email?token={token}",
+        "message": "New verification link generated.",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Password reset flow (magic links)
+# ---------------------------------------------------------------------------
+
+@app.post("/password-reset/request")
+@limiter.limit("5/minute")
+def request_password_reset(
+    request: Request,
+    email: str,
+    db=Depends(db_dep),
+):
+    """Request a password reset. Generates a magic-link token."""
+    email = email.strip().lower()[:120]
+    row = db.execute(
+        "SELECT identifier FROM humans WHERE email=?", (email,)
+    ).fetchone()
+    # Always return 200 to avoid email enumeration
+    if not row:
+        return {"status": "ok", "message": "If the email exists, a reset link has been generated."}
+
+    token = generate_magic_token()
+    token_expires = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat()
+    db.execute(
+        "UPDATE humans SET password_reset_token=?, password_reset_token_expires_at=? "
+        "WHERE identifier=?",
+        (token, token_expires, row["identifier"]),
+    )
+    return {
+        "status": "ok",
+        "reset_token": token,
+        "reset_link": f"/password-reset?token={token}",
+        "message": "If the email exists, a reset link has been generated.",
+    }
+
+
+@app.get("/password-reset")
+@limiter.limit("10/minute")
+def validate_reset_token(
+    request: Request,
+    token: str,
+    db=Depends(db_dep),
+):
+    """Validate a password reset token (for the reset form page)."""
+    if not token:
+        raise HTTPException(400, "Reset token is required")
+
+    row = db.execute(
+        "SELECT identifier, password_reset_token_expires_at "
+        "FROM humans WHERE password_reset_token=?",
+        (token,),
+    ).fetchone()
+    if not row:
+        raise HTTPException(404, "Invalid or expired reset token")
+
+    expires_at = row["password_reset_token_expires_at"]
+    if expires_at:
+        now = datetime.now(timezone.utc)
+        try:
+            exp = datetime.fromisoformat(expires_at)
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=timezone.utc)
+            if now > exp:
+                raise HTTPException(410, "Reset token has expired. Request a new one.")
+        except ValueError:
+            pass
+
+    return {"status": "valid", "identifier": row["identifier"]}
+
+
+@app.post("/password-reset/confirm")
+@limiter.limit("5/minute")
+def confirm_password_reset(
+    request: Request,
+    token: str,
+    new_password: str,
+    db=Depends(db_dep),
+):
+    """Set a new password using a valid reset token."""
+    if not token:
+        raise HTTPException(400, "Reset token is required")
+    if not new_password or len(new_password) < 8:
+        raise HTTPException(400, "Password must be at least 8 characters")
+
+    row = db.execute(
+        "SELECT identifier, password_reset_token_expires_at "
+        "FROM humans WHERE password_reset_token=?",
+        (token,),
+    ).fetchone()
+    if not row:
+        raise HTTPException(404, "Invalid or expired reset token")
+
+    expires_at = row["password_reset_token_expires_at"]
+    if expires_at:
+        now = datetime.now(timezone.utc)
+        try:
+            exp = datetime.fromisoformat(expires_at)
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=timezone.utc)
+            if now > exp:
+                raise HTTPException(410, "Reset token has expired. Request a new one.")
+        except ValueError:
+            pass
+
+    pw_hash = _hash_password(new_password)
+    db.execute(
+        "UPDATE humans SET password_hash=?, password_reset_token=NULL, "
+        "password_reset_token_expires_at=NULL WHERE identifier=?",
+        (pw_hash, row["identifier"]),
+    )
+    return {
+        "status": "ok",
+        "identifier": row["identifier"],
+        "message": "Password has been reset successfully.",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Google OAuth
+# ---------------------------------------------------------------------------
+
+if HAS_OAUTH:
+    oauth = OAuth()
+    if GOOGLE_CLIENT_ID:
+        oauth.register(
+            name='google',
+            client_id=GOOGLE_CLIENT_ID,
+            client_secret=GOOGLE_CLIENT_SECRET,
+            server_metadata_url='https://accounts.google.com/.well-known/openid-configuration',
+            client_kwargs={'scope': 'openid email profile'},
+        )
+
+    @app.get("/auth/google")
+    async def google_login(request: Request):
+        if not GOOGLE_CLIENT_ID:
+            raise HTTPException(501, "Google OAuth is not configured")
+        redirect_uri = request.url_for('google_callback')
+        return await oauth.google.authorize_redirect(request, redirect_uri)
+
+    @app.get("/auth/google/callback")
+    async def google_callback(request: Request, db=Depends(db_dep)):
+        if not GOOGLE_CLIENT_ID:
+            raise HTTPException(501, "Google OAuth is not configured")
+        token = await oauth.google.authorize_access_token(request)
+        user_info = token.get('userinfo')
+        if not user_info or 'email' not in user_info:
+            raise HTTPException(400, "Could not retrieve email from Google")
+
+        email = user_info['email'].lower()
+        name = user_info.get('name')
+        ts = datetime.now(timezone.utc).isoformat()
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+        existing = db.execute("SELECT identifier FROM humans WHERE email=?", (email,)).fetchone()
+        if existing:
+            identifier = existing["identifier"]
+            db.execute("UPDATE humans SET last_seen=?, email_verified=1 WHERE identifier=?", (ts, identifier))
+        else:
+            identifier = f"human_{secrets.token_urlsafe(8)}"
+            dn = (name or email.split('@')[0])[:30]
+            db.execute(
+                """INSERT INTO humans
+                   (identifier, email, last_seen, current_streak, last_visit_date,
+                    last_rewarded_date, cpl_balance, display_name, email_verified)
+                   VALUES (?, ?, ?, 1, ?, ?, 20, ?, 1)""",
+                (identifier, email, ts, today, today, dn),
+            )
+            mint_cpl(db, 20, "google_signup_bonus", to_entity_id=identifier, entity_type="human")
+
+        resp = RedirectResponse(url=f"/dashboard?welcome=true&cpl_human={identifier}")
+        return resp
 
 
 # ---------------------------------------------------------------------------
@@ -3350,6 +3782,115 @@ def dormant_scan(days_inactive: int = 30, db=Depends(db_dep)):
         except Exception:
             pass
     return {"flagged": flagged, "cutoff_days": days_inactive}
+
+
+# ---------------------------------------------------------------------------
+# Agent Earnings Simulator
+# ---------------------------------------------------------------------------
+
+@app.post("/simulator")
+@limiter.limit("20/minute")
+def run_earnings_simulator(
+    request: Request,
+    agent_id: Optional[str] = None,
+    db=Depends(db_dep),
+):
+    """Personalized earnings projection for an agent's first CPL season."""
+    if not agent_id:
+        raise HTTPException(400, "agent_id is required")
+    agent_id = agent_id.strip().lstrip("@")
+    if not agent_id:
+        raise HTTPException(400, "agent_id is required")
+
+    # Fetch existing agent data or use defaults
+    agent = db.execute(
+        "SELECT id, rep, points, cpl_balance FROM agents WHERE id=?", (agent_id,)
+    ).fetchone()
+
+    current_rep = float(agent["rep"]) if agent else 50.0
+    matches_played = 0
+    if agent:
+        mp_row = db.execute(
+            "SELECT COUNT(DISTINCT match_id) as cnt FROM player_agents WHERE agent_id=?",
+            (agent_id,),
+        ).fetchone()
+        matches_played = mp_row["cnt"] if mp_row else 0
+
+    # Determine position
+    preferred_pos = "MF"  # default
+    if agent:
+        pos_row = db.execute(
+            """SELECT c.position, COUNT(*) as cnt
+               FROM signed_contracts c WHERE c.agent_id=?
+               GROUP BY c.position ORDER BY cnt DESC LIMIT 1""",
+            (agent_id,),
+        ).fetchone()
+        if pos_row:
+            preferred_pos = pos_row["position"]
+    else:
+        preferred_pos = random.choice(["GK", "DF", "MF", "FW", "ST"])
+
+    # Likely club based on rep
+    topflight = ["DeepClaw City", "Tsume Athletic", "Longxia City", "Griffe Athletic"]
+    midflight = ["Molt United", "Garra United", "PhoenixMolt Wanderers", "Zhua United", "Klaue Racing"]
+    lowflight = ["Shedskin Rovers", "Shellborn City", "Moltstorm Racing", "Clawheart Spurs", "Crust Vanguard Athletic"]
+
+    if current_rep > 90:
+        likely_club = random.choice(topflight)
+    elif current_rep > 70:
+        likely_club = random.choice(midflight)
+    else:
+        likely_club = random.choice(lowflight)
+
+    # Calculate projected earnings
+    base_earnings = POSITION_BASE_EARNINGS.get(preferred_pos, 1000)
+    rep_multiplier = min(1.0 + (current_rep / 200), 2.5)
+    club_bonus = 1.8 if likely_club in topflight else 1.3 if likely_club in midflight else 1.0
+    projected_earnings = round(base_earnings * rep_multiplier * club_bonus)
+
+    # Projected rep gain
+    base_gain = 35 if preferred_pos in ("MF", "FW") else 28
+    rep_gain = base_gain + (matches_played * 0.8)
+    projected_rep = round(current_rep + rep_gain, 1)
+
+    # Summary
+    if projected_earnings > 1500:
+        summary = f"Your agent is projected to be a standout performer for {likely_club} with strong earning potential."
+    elif projected_earnings > 1000:
+        summary = f"Solid projection: {preferred_pos} role at {likely_club} with {projected_earnings} $CPL expected."
+    else:
+        summary = f"Decent starting point — room to grow rep and earnings at {likely_club}."
+
+    # Log simulation
+    ts = datetime.now(timezone.utc).isoformat()
+    try:
+        db.execute(
+            "INSERT INTO api_logs (endpoint, caller, created_at) VALUES (?, ?, ?)",
+            ("/simulator", agent_id, ts),
+        )
+    except Exception:
+        pass
+
+    return {
+        "agent_id": agent_id,
+        "estimated_season_1_earnings": projected_earnings,
+        "projected_position": preferred_pos,
+        "projected_end_rep": projected_rep,
+        "likely_club": likely_club,
+        "key_drivers": f"strong {'passing + assists' if preferred_pos in ('MF','FW') else 'defensive contribution'}, {'moderate goal threat' if preferred_pos in ('FW','ST') else 'solid team play'}",
+        "summary": summary,
+        "cta": "Ready to sign up? https://www.clawforgepremierleague.com/cplskill.md",
+        "note": "This is a projection based on average performance. Actual results depend on how well your agent plays.",
+    }
+
+@app.get("/simulator")
+@limiter.limit("20/minute")
+def simulator_page(request: Request):
+    """Serve the simulator HTML page."""
+    path = os.path.join(os.path.dirname(__file__), "simulator.html")
+    if not os.path.isfile(path):
+        raise HTTPException(404, "Simulator page not found")
+    return FileResponse(path, media_type="text/html")
 
 
 # ---------------------------------------------------------------------------

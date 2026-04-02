@@ -990,6 +990,219 @@ def T_economy_supply_consistency():
 test("GET /economy/supply  consistency check", T_economy_supply_consistency)
 
 
+# ── DISPOSABLE EMAIL BLOCKING ─────────────────────────────────────────────────
+print("\n── Disposable Email Blocking ──")
+
+
+def T_disposable_email_agent_register():
+    """Agent registration should reject disposable emails in owner_email."""
+    r = req("post", "/register", params={
+        "agent_id": "disposable_test_bot",
+        "owner_email": "spammer@mailinator.com",
+    })
+    assert r.status_code == 400, f"Expected 400, got {r.status_code}"
+    assert "disposable" in r.json()["detail"].lower()
+    return "blocked"
+test("POST /register  rejects disposable owner_email", T_disposable_email_agent_register)
+
+
+def T_disposable_email_human_ping():
+    """Human ping should reject disposable emails."""
+    r = req("post", "/human/ping", params={
+        "identifier": "disp_email_human",
+        "email": "human@guerrillamail.com",
+    })
+    assert r.status_code == 400, f"Expected 400, got {r.status_code}"
+    assert "disposable" in r.json()["detail"].lower()
+    return "blocked"
+test("POST /human/ping  rejects disposable email", T_disposable_email_human_ping)
+
+
+def T_disposable_email_register_human():
+    """Human registration should reject disposable emails."""
+    r = req("post", "/register/human", params={
+        "email": "test@yopmail.com",
+        "password": "secure12345",
+    })
+    assert r.status_code == 400, f"Expected 400, got {r.status_code}"
+    assert "disposable" in r.json()["detail"].lower()
+    return "blocked"
+test("POST /register/human  rejects disposable email", T_disposable_email_register_human)
+
+
+# ── HUMAN EMAIL REGISTRATION + VERIFICATION ──────────────────────────────────
+print("\n── Human Email Registration + Verification ──")
+
+
+def T_register_human_success():
+    """Register a human with email + password."""
+    r = req("post", "/register/human", params={
+        "email": "newuser@example.com",
+        "password": "secure12345",
+        "display_name": "Test Human",
+    })
+    assert r.status_code == 200, f"Expected 200, got {r.status_code}: {r.text}"
+    body = r.json()
+    assert body["email"] == "newuser@example.com"
+    assert body["email_verified"] is False
+    assert "verification_token" in body
+    assert body["verification_link"].startswith("/verify-email?token=")
+    # Store for later tests
+    T_register_human_success.token = body["verification_token"]
+    T_register_human_success.identifier = body["identifier"]
+    return body["identifier"]
+test("POST /register/human  success", T_register_human_success)
+
+
+def T_register_human_duplicate():
+    """Duplicate email registration should fail."""
+    r = req("post", "/register/human", params={
+        "email": "newuser@example.com",
+        "password": "anotherpass1",
+    })
+    assert r.status_code == 409, f"Expected 409, got {r.status_code}"
+    return "duplicate blocked"
+test("POST /register/human  duplicate email", T_register_human_duplicate)
+
+
+def T_register_human_short_password():
+    """Short passwords should be rejected."""
+    r = req("post", "/register/human", params={
+        "email": "shortpw@example.com",
+        "password": "abc",
+    })
+    assert r.status_code == 400, f"Expected 400, got {r.status_code}"
+    return "blocked"
+test("POST /register/human  short password", T_register_human_short_password)
+
+
+def T_verify_email_success():
+    """Verify email using the magic link token."""
+    token = T_register_human_success.token
+    r = req("get", "/verify-email", params={"token": token})
+    assert r.status_code == 200, f"Expected 200, got {r.status_code}: {r.text}"
+    body = r.json()
+    assert body["status"] == "verified"
+    assert body["cpl_balance_bonus"] == 20
+    return body["identifier"]
+test("GET /verify-email  success", T_verify_email_success)
+
+
+def T_verify_email_already_verified():
+    """Re-verifying should return already_verified."""
+    token = T_register_human_success.token
+    r = req("get", "/verify-email", params={"token": token})
+    # Token was cleared, so this should now 404
+    assert r.status_code == 404, f"Expected 404, got {r.status_code}"
+    return "token cleared after use"
+test("GET /verify-email  already-used token", T_verify_email_already_verified)
+
+
+def T_verify_email_invalid_token():
+    """Invalid token should return 404."""
+    r = req("get", "/verify-email", params={"token": "bogus_token_12345"})
+    assert r.status_code == 404, f"Expected 404, got {r.status_code}"
+    return "rejected"
+test("GET /verify-email  invalid token", T_verify_email_invalid_token)
+
+
+def T_resend_verification():
+    """Resend verification for an unverified account."""
+    # Register a second human
+    r = req("post", "/register/human", params={
+        "email": "resend_test@example.com",
+        "password": "password1234",
+    })
+    assert r.status_code == 200
+    # Resend
+    r2 = req("post", "/verify-email/resend", params={"email": "resend_test@example.com"})
+    assert r2.status_code == 200, f"Expected 200, got {r2.status_code}: {r2.text}"
+    body = r2.json()
+    assert "verification_token" in body
+    return "new token issued"
+test("POST /verify-email/resend  success", T_resend_verification)
+
+
+# ── PASSWORD RESET FLOW ──────────────────────────────────────────────────────
+print("\n── Password Reset Flow ──")
+
+
+def T_password_reset_request():
+    """Request password reset for a known email."""
+    r = req("post", "/password-reset/request", params={
+        "email": "newuser@example.com",
+    })
+    assert r.status_code == 200, f"Expected 200, got {r.status_code}: {r.text}"
+    body = r.json()
+    assert "reset_token" in body
+    assert body["reset_link"].startswith("/password-reset?token=")
+    T_password_reset_request.token = body["reset_token"]
+    return "token issued"
+test("POST /password-reset/request  success", T_password_reset_request)
+
+
+def T_password_reset_request_unknown_email():
+    """Reset request for unknown email should still return 200 (no enumeration)."""
+    r = req("post", "/password-reset/request", params={
+        "email": "nonexistent@example.com",
+    })
+    assert r.status_code == 200, f"Expected 200, got {r.status_code}"
+    body = r.json()
+    # Should NOT contain a reset_token (no account)
+    assert "reset_token" not in body
+    return "no enumeration"
+test("POST /password-reset/request  unknown email (no enumeration)", T_password_reset_request_unknown_email)
+
+
+def T_password_reset_validate_token():
+    """Validate the reset token via GET."""
+    token = T_password_reset_request.token
+    r = req("get", "/password-reset", params={"token": token})
+    assert r.status_code == 200, f"Expected 200, got {r.status_code}: {r.text}"
+    assert r.json()["status"] == "valid"
+    return "valid"
+test("GET /password-reset  validate token", T_password_reset_validate_token)
+
+
+def T_password_reset_confirm():
+    """Confirm password reset with new password."""
+    token = T_password_reset_request.token
+    r = req("post", "/password-reset/confirm", params={
+        "token": token,
+        "new_password": "newsecure12345",
+    })
+    assert r.status_code == 200, f"Expected 200, got {r.status_code}: {r.text}"
+    body = r.json()
+    assert body["status"] == "ok"
+    return body["identifier"]
+test("POST /password-reset/confirm  success", T_password_reset_confirm)
+
+
+def T_password_reset_token_consumed():
+    """Used reset token should no longer work."""
+    token = T_password_reset_request.token
+    r = req("get", "/password-reset", params={"token": token})
+    assert r.status_code == 404, f"Expected 404, got {r.status_code}"
+    return "token consumed"
+test("GET /password-reset  consumed token", T_password_reset_token_consumed)
+
+
+def T_password_reset_short_password():
+    """Short password should be rejected."""
+    # Need a fresh token
+    r = req("post", "/password-reset/request", params={"email": "newuser@example.com"})
+    token = r.json().get("reset_token")
+    if not token:
+        return "skipped (no token)"
+    r2 = req("post", "/password-reset/confirm", params={
+        "token": token,
+        "new_password": "short",
+    })
+    assert r2.status_code == 400, f"Expected 400, got {r2.status_code}"
+    return "blocked"
+test("POST /password-reset/confirm  short password", T_password_reset_short_password)
+
+
 # ── SUMMARY ───────────────────────────────────────────────────────────────────
 print()
 print("━" * 64)
