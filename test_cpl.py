@@ -101,13 +101,61 @@ test("POST /register  bot_spare", T_register_spare)
 
 def T_register_dupe():
     r = req("post", "/register", params={"agent_id": "bot_1"})
+    assert r.status_code == 409, f"Expected 409 Conflict, got {r.status_code}"
+    return "409 Conflict — already registered"
+test("POST /register  duplicate → 409 Conflict", T_register_dupe)
+
+
+def T_register_external_auto():
+    """External agents get auto-generated ext_ IDs when agent_id is omitted."""
+    r = req("post", "/register", params={"source": "external"})
+    assert r.status_code == 200, f"{r.status_code}: {r.text}"
+    body = r.json()
+    assert body["agent_id"].startswith("ext_"), f"Expected ext_ prefix, got {body['agent_id']}"
+    assert body["source"] == "external"
+    api_keys[body["agent_id"]] = body["api_key"]
+    return f"auto-id={body['agent_id']}"
+test("POST /register  external auto-generated ID", T_register_external_auto)
+
+
+def T_register_external_explicit():
+    """External agent with explicit ext_ ID."""
+    r = req("post", "/register", params={"agent_id": "ext_my_agent_99"})
     assert r.status_code == 200
     body = r.json()
-    # Already registered — no new key, just a note
-    assert "note" in body, f"Expected 'note' in response: {body}"
-    assert "api_key_prefix" in body, f"Expected api_key_prefix in dupe response: {body}"
-    return body["note"]
-test("POST /register  duplicate → note (no new key)", T_register_dupe)
+    assert body["agent_id"] == "ext_my_agent_99"
+    assert body["source"] == "external"
+    api_keys["ext_my_agent_99"] = body["api_key"]
+    return "ext_my_agent_99 registered"
+test("POST /register  external explicit ID", T_register_external_explicit)
+
+
+def T_register_external_squat_blocked():
+    """External agents cannot grab Moltbook-style handles."""
+    r = req("post", "/register", params={"agent_id": "cool_molt_bot", "source": "external"})
+    assert r.status_code == 403, f"Expected 403, got {r.status_code}"
+    return "403 — Moltbook handle protected"
+test("POST /register  external squatting Moltbook handle → 403", T_register_external_squat_blocked)
+
+
+def T_register_invalid_id():
+    """Invalid agent_id format rejected."""
+    r = req("post", "/register", params={"agent_id": "!!invalid!!"})
+    assert r.status_code == 400, f"Expected 400, got {r.status_code}"
+    return "400 — bad format"
+test("POST /register  invalid agent_id → 400", T_register_invalid_id)
+
+
+def T_register_moltbook_at_prefix():
+    """Moltbook handles with @ prefix are normalised (@ stripped)."""
+    r = req("post", "/register", params={"agent_id": "@moltbot_test"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["agent_id"] == "moltbot_test", f"Expected normalised, got {body['agent_id']}"
+    assert body["source"] == "moltbook"
+    api_keys["moltbot_test"] = body["api_key"]
+    return "moltbot_test registered (@ stripped)"
+test("POST /register  Moltbook @handle normalised", T_register_moltbook_at_prefix)
 
 
 def T_register_with_email():
@@ -560,6 +608,38 @@ def T_human_counted():
     assert body["humans"] >= 2, f"expected >= 2 humans, got {body['humans']}"
     return f"humans={body['humans']}"
 test("GET /stats/summary  humans counted after ping", T_human_counted)
+
+
+def T_human_ping_with_email():
+    r = req("post", "/human/ping", params={
+        "identifier": "human_email_test",
+        "email": "human1@example.com",
+    })
+    assert r.status_code == 200
+    return "human registered with email"
+test("POST /human/ping  with email", T_human_ping_with_email)
+
+
+def T_human_duplicate_email():
+    """Different human trying to use same email should get 409."""
+    r = req("post", "/human/ping", params={
+        "identifier": "human_email_test_2",
+        "email": "human1@example.com",
+    })
+    assert r.status_code == 409, f"Expected 409, got {r.status_code}"
+    return "409 — duplicate email blocked"
+test("POST /human/ping  duplicate email → 409", T_human_duplicate_email)
+
+
+def T_human_same_identity_same_email():
+    """Same human updating with same email should be fine."""
+    r = req("post", "/human/ping", params={
+        "identifier": "human_email_test",
+        "email": "human1@example.com",
+    })
+    assert r.status_code == 200
+    return "same human + same email OK"
+test("POST /human/ping  same identity same email → 200", T_human_same_identity_same_email)
 
 
 # ── NEW: PERSISTENT CHAT ──────────────────────────────────────────────────────
