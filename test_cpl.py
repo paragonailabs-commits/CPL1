@@ -848,6 +848,68 @@ def T_claim_status_unclaimed():
 test("GET /claim/status  unclaimed agent", T_claim_status_unclaimed)
 
 
+# ── TOKEN ECONOMY ────────────────────────────────────────────────────────────
+print("\n── TOKEN ECONOMY ────────────────────────────────────────────")
+
+
+def T_economy_supply():
+    r = req("get", "/economy/supply")
+    assert r.status_code == 200
+    body = r.json()
+    assert "total_minted" in body
+    assert "circulating_supply" in body
+    assert "treasury_balance" in body
+    assert "wallet_check" in body
+    # After registering 12 agents (bot_1..10 + bot_spare + bot_email),
+    # each gets 250 CPL signup bonus = 3000 total
+    assert body["total_minted"] >= 3000, f"Expected >= 3000 minted, got {body['total_minted']}"
+    assert body["circulating_supply"] >= 3000
+    assert body["treasury_balance"] == 0  # no spending yet
+    wc = body["wallet_check"]
+    assert wc["agent_balances"] >= 3000, f"agent_balances={wc['agent_balances']}"
+    return f"minted={body['total_minted']} circ={body['circulating_supply']} treasury={body['treasury_balance']}"
+test("GET /economy/supply", T_economy_supply)
+
+
+def T_economy_transactions():
+    r = req("get", "/economy/transactions", params={"limit": 5})
+    assert r.status_code == 200
+    body = r.json()
+    assert isinstance(body, list)
+    assert len(body) > 0, "Expected at least one transaction"
+    tx = body[0]
+    assert "tx_type" in tx
+    assert "amount" in tx
+    assert "reason" in tx
+    return f"{len(body)} transactions returned"
+test("GET /economy/transactions", T_economy_transactions)
+
+
+def T_economy_transactions_filter():
+    r = req("get", "/economy/transactions", params={"entity_id": "bot_1"})
+    assert r.status_code == 200
+    body = r.json()
+    assert len(body) >= 1, "bot_1 should have at least signup tx"
+    assert all(
+        tx.get("to_entity_id") == "bot_1" or tx.get("from_entity_id") == "bot_1"
+        for tx in body
+    ), "All transactions should involve bot_1"
+    return f"{len(body)} transactions for bot_1"
+test("GET /economy/transactions  (filtered by entity_id)", T_economy_transactions_filter)
+
+
+def T_economy_supply_consistency():
+    """Verify circulating_supply matches wallet totals."""
+    r = req("get", "/economy/supply")
+    body = r.json()
+    wc = body["wallet_check"]
+    # circulating_supply should equal sum of all wallets
+    assert body["circulating_supply"] == wc["wallets_total"], \
+        f"Supply mismatch: circulating={body['circulating_supply']} wallets={wc['wallets_total']}"
+    return f"circulating={body['circulating_supply']} == wallets={wc['wallets_total']}"
+test("GET /economy/supply  consistency check", T_economy_supply_consistency)
+
+
 # ── SUMMARY ───────────────────────────────────────────────────────────────────
 print()
 print("━" * 64)
