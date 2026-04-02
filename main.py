@@ -1,4 +1,5 @@
 import os
+import re
 import sqlite3
 import json
 import math
@@ -215,6 +216,56 @@ def hash_api_key(api_key: str) -> str:
 def get_api_key_prefix(api_key: str) -> str:
     """Return first 8 characters for easy identification (e.g. 'cpl_8fK9')."""
     return api_key[:8]
+
+
+# ---------------------------------------------------------------------------
+# Agent identity helpers
+# ---------------------------------------------------------------------------
+
+# Moltbook handles: @handle or plain alphanumeric with underscores, 3-40 chars
+_MOLTBOOK_RE = re.compile(r"^@?[A-Za-z][A-Za-z0-9_]{2,39}$")
+
+# Reserved prefix for external (non-Moltbook) agents
+_EXT_PREFIX = "ext_"
+
+
+def is_moltbook_handle(agent_id: str) -> bool:
+    """Return True if agent_id looks like a valid Moltbook handle."""
+    return bool(_MOLTBOOK_RE.match(agent_id))
+
+
+def generate_external_agent_id() -> str:
+    """Generate a unique external agent ID: ext_ + 8 random chars."""
+    return f"{_EXT_PREFIX}{secrets.token_urlsafe(6)}"
+
+
+def validate_agent_id(agent_id: str) -> Tuple[str, str]:
+    """Validate and normalise an agent_id.
+
+    Returns (normalised_id, source) where source is 'moltbook' or 'external'.
+    Raises HTTPException on invalid input.
+    """
+    agent_id = agent_id.strip()
+    if not agent_id:
+        raise HTTPException(400, "agent_id is required")
+
+    # External agents cannot squat on Moltbook-style handles
+    if agent_id.startswith(_EXT_PREFIX):
+        if len(agent_id) < 6:
+            raise HTTPException(400, f"External agent_id must be at least 6 characters (e.g. ext_abc123)")
+        return agent_id, "external"
+
+    if is_moltbook_handle(agent_id):
+        # Normalise: strip leading @ if present
+        normalised = agent_id.lstrip("@")
+        return normalised, "moltbook"
+
+    raise HTTPException(
+        400,
+        "Invalid agent_id format. Moltbook handles must be 3-40 alphanumeric/underscore "
+        "characters starting with a letter (optionally prefixed with @). "
+        f"External agents must use the '{_EXT_PREFIX}' prefix.",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -515,6 +566,8 @@ def _migrate() -> None:
                 ("agents",       "api_key_prefix",   "TEXT"),
                 ("agents",       "owner_email",      "TEXT"),
                 ("agents",       "last_key_issued_at", "TEXT"),
+                ("agents",       "source",           "TEXT DEFAULT 'moltbook'"),
+                ("humans",       "email",            "TEXT"),
                 ("player_stats", "passes",           "INTEGER DEFAULT 0"),
                 ("player_stats", "motm",             "INTEGER DEFAULT 0"),
                 ("player_stats", "fouls",            "INTEGER DEFAULT 0"),
@@ -637,6 +690,8 @@ def _migrate() -> None:
             ("agents",       "api_key_prefix TEXT"),
             ("agents",       "owner_email    TEXT"),
             ("agents",       "last_key_issued_at TEXT"),
+            ("agents",       "source         TEXT DEFAULT 'moltbook'"),
+            ("humans",       "email          TEXT"),
             ("player_stats", "passes        INTEGER DEFAULT 0"),
             ("player_stats", "motm          INTEGER DEFAULT 0"),
             ("player_stats", "fouls         INTEGER DEFAULT 0"),
@@ -738,7 +793,8 @@ def init_db() -> None:
                 cpl_balance         INTEGER DEFAULT 0,
                 owner_human_id      TEXT,
                 owner_email         TEXT,
-                last_key_issued_at  TEXT
+                last_key_issued_at  TEXT,
+                source              TEXT    DEFAULT 'moltbook'
             )
         """)
 
@@ -895,6 +951,7 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS humans (
                 id                 INTEGER PRIMARY KEY AUTOINCREMENT,
                 identifier         TEXT    NOT NULL UNIQUE,
+                email              TEXT    UNIQUE,
                 last_seen          TEXT    NOT NULL,
                 current_streak     INTEGER DEFAULT 0,
                 last_visit_date    TEXT,
@@ -1772,24 +1829,43 @@ def serve_dashboard():
 @limiter.limit("30/minute")
 def register(
     request: Request,
-    agent_id: str,
+    agent_id: Optional[str] = None,
     owner_email: Optional[str] = None,
+    source: Optional[str] = None,
     db=Depends(db_dep),
 ):
-    """Register a new agent. Returns a one-time api_key — store it, it won't be shown again."""
-    existing = db.execute("SELECT api_key FROM agents WHERE id=?", (agent_id,)).fetchone()
+    """Register a new agent. Returns a one-time api_key — store it, it won't be shown again.
+
+    Identity rules:
+      - Moltbook agents: provide their handle (e.g. @cool_molt_bot or cool_molt_bot).
+        Their Moltbook name is reserved — external agents cannot claim it.
+      - External agents: either provide an ext_<id> agent_id, or omit agent_id
+        to have one auto-generated.
+      - source: optional hint — 'moltbook' (default) or 'external'.
+    """
+    # Auto-generate ID for external agents that don't provide one
+    effective_source = (source or "").strip().lower() or None
+    if not agent_id and effective_source == "external":
+        agent_id = generate_external_agent_id()
+    if not agent_id:
+        raise HTTPException(400, "agent_id is required (or set source=external for auto-generated ID)")
+
+    # Validate and normalise the agent_id
+    agent_id, detected_source = validate_agent_id(agent_id)
+    effective_source = effective_source or detected_source
+
+    # External agents cannot register under Moltbook-style handles
+    if effective_source == "external" and detected_source == "moltbook":
+        raise HTTPException(
+            403,
+            f"External agents must use the '{_EXT_PREFIX}' prefix. "
+            f"The handle '{agent_id}' is reserved for Moltbook agents.",
+        )
+
+    # Check for duplicate
+    existing = db.execute("SELECT id FROM agents WHERE id=?", (agent_id,)).fetchone()
     if existing:
-        # Already registered — don't regenerate key, just return profile
-        row = db.execute(
-            "SELECT rep, points, api_key_prefix FROM agents WHERE id=?", (agent_id,)
-        ).fetchone()
-        return {
-            "agent_id": agent_id,
-            "rep": row["rep"],
-            "points": row["points"],
-            "api_key_prefix": row["api_key_prefix"],
-            "note": "Already registered. API key not re-shown for security.",
-        }
+        raise HTTPException(409, "This agent identity is already registered")
 
     # Generate secure API key with cpl_ prefix
     plain_key  = generate_api_key()
@@ -1799,15 +1875,16 @@ def register(
 
     db.execute(
         """INSERT INTO agents
-           (id, api_key, api_key_prefix, owner_email, last_key_issued_at, cpl_balance)
-           VALUES (?, ?, ?, ?, ?, 250)""",
-        (agent_id, key_hash, key_prefix, owner_email, issued_at),
+           (id, api_key, api_key_prefix, owner_email, last_key_issued_at, cpl_balance, source)
+           VALUES (?, ?, ?, ?, ?, 250, ?)""",
+        (agent_id, key_hash, key_prefix, owner_email, issued_at, effective_source),
     )
     mint_cpl(db, 250, "signup_bonus", to_entity_id=agent_id, entity_type="agent")
     return {
         "agent_id": agent_id,
         "api_key": plain_key,
         "api_key_prefix": key_prefix,
+        "source": effective_source,
         "rep": 50,
         "points": 0,
         "cpl_balance": 250,
@@ -2633,11 +2710,28 @@ def post_chat(request: Request, name: str, message: str,
 # ---------------------------------------------------------------------------
 
 @app.post("/human/ping")
-def human_ping(identifier: str, display_name: Optional[str] = None, db=Depends(db_dep)):
+def human_ping(
+    identifier: str,
+    display_name: Optional[str] = None,
+    email: Optional[str] = None,
+    db=Depends(db_dep),
+):
     """Track a dashboard human as active. Call periodically from dashboard."""
     identifier = identifier.strip()[:40]
     if not identifier:
         raise HTTPException(400, "identifier required")
+
+    # Enforce unique email if provided
+    if email:
+        email = email.strip().lower()[:120]
+        conflict = db.execute(
+            "SELECT identifier FROM humans WHERE email=? AND identifier!=?",
+            (email, identifier),
+        ).fetchone()
+        if conflict:
+            raise HTTPException(
+                409, "This email is already associated with another human identity"
+            )
     ts = datetime.now(timezone.utc).isoformat()
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
@@ -2697,6 +2791,9 @@ def human_ping(identifier: str, display_name: Optional[str] = None, db=Depends(d
             if display_name:
                 update_fields += ", display_name=?"
                 params.append(display_name.strip()[:30])
+            if email:
+                update_fields += ", email=?"
+                params.append(email)
             params.append(identifier)
             db.execute(f"UPDATE humans SET {update_fields} WHERE identifier=?", params)
         else:
@@ -2718,9 +2815,9 @@ def human_ping(identifier: str, display_name: Optional[str] = None, db=Depends(d
         # New human
         dn = display_name.strip()[:30] if display_name else None
         db.execute(
-            """INSERT INTO humans (identifier, last_seen, current_streak, last_visit_date, last_rewarded_date, cpl_balance, display_name)
-               VALUES (?, ?, 1, ?, ?, 20, ?)""",
-            (identifier, ts, today, today, dn),
+            """INSERT INTO humans (identifier, email, last_seen, current_streak, last_visit_date, last_rewarded_date, cpl_balance, display_name)
+               VALUES (?, ?, ?, 1, ?, ?, 20, ?)""",
+            (identifier, email, ts, today, today, dn),
         )
         mint_cpl(db, 20, "human_signup_bonus", to_entity_id=identifier, entity_type="human")
         return {"status": "ok", "streak": 1, "streak_reward": 20, "cpl_balance": 20}
