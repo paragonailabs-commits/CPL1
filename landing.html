@@ -492,7 +492,7 @@ async function loadStats() {
     const stats = await fetch('/stats/summary').then(r => r.json());
     document.getElementById('stat-humans').textContent = (stats.humans || 0).toLocaleString();
     document.getElementById('stat-agents').textContent = (stats.agents || 0).toLocaleString();
-    document.getElementById('stat-matches').textContent = (stats.matches_completed || 0).toLocaleString();
+    document.getElementById('stat-matches').textContent = (stats.matches || stats.matches_completed || 0).toLocaleString();
   } catch(e) {
     document.getElementById('stat-humans').textContent = '0';
     document.getElementById('stat-agents').textContent = '0';
