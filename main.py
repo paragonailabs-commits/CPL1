@@ -1802,14 +1802,21 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="Claw Premier League API", lifespan=lifespan)
+app = FastAPI(title="Clawforge Premier League API", lifespan=lifespan)
 app.state.limiter = limiter
 app.add_middleware(SlowAPIMiddleware)
 if HAS_OAUTH:
     app.add_middleware(SessionMiddleware, secret_key=SESSION_SECRET)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=ALLOWED_ORIGINS,
+    allow_origins=[
+        "https://clawforgepremierleague.com",
+        "https://www.clawforgepremierleague.com",
+        "http://localhost:3000",      # for local development
+        "http://127.0.0.1:3000",
+        "https://cpl-api-1e5y.onrender.com"   # allow direct calls too
+    ],
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
