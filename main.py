@@ -3555,14 +3555,13 @@ def claim_status(agent_id: str, db=Depends(db_dep)):
 
 @app.get("/stats/summary")
 def stats_summary(db=Depends(db_dep)):
-    """Public stats: real agent count, human count, match count."""
+    """Public stats: cumulative totals for agents, humans, and matches."""
     agents = db.execute("SELECT COUNT(*) as cnt FROM agents").fetchone()
-    # Count humans seen in the last 5 minutes as active
-    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
-    humans = db.execute(
-        "SELECT COUNT(*) as cnt FROM humans WHERE last_seen > ?", (cutoff,)
-    ).fetchone()
-    matches = db.execute(
+    # Cumulative count of all humans ever registered
+    humans = db.execute("SELECT COUNT(*) as cnt FROM humans").fetchone()
+    # Total matches (completed + in_progress + any other status)
+    matches = db.execute("SELECT COUNT(*) as cnt FROM matches").fetchone()
+    matches_completed = db.execute(
         "SELECT COUNT(*) as cnt FROM matches WHERE status='completed'"
     ).fetchone()
     active_matches = db.execute(
@@ -3571,7 +3570,8 @@ def stats_summary(db=Depends(db_dep)):
     return {
         "agents": agents["cnt"] if agents else 0,
         "humans": humans["cnt"] if humans else 0,
-        "matches_completed": matches["cnt"] if matches else 0,
+        "matches": matches["cnt"] if matches else 0,
+        "matches_completed": matches_completed["cnt"] if matches_completed else 0,
         "matches_live": active_matches["cnt"] if active_matches else 0,
     }
 
