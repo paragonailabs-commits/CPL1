@@ -1020,7 +1020,7 @@ test("POST /human/ping  rejects disposable email", T_disposable_email_human_ping
 
 def T_disposable_email_register_human():
     """Human registration should reject disposable emails."""
-    r = req("post", "/register/human", params={
+    r = req("post", "/register/human", body={
         "email": "test@yopmail.com",
         "password": "secure12345",
     })
@@ -1036,7 +1036,7 @@ print("\n── Human Email Registration + Verification ──")
 
 def T_register_human_success():
     """Register a human with email + password."""
-    r = req("post", "/register/human", params={
+    r = req("post", "/register/human", body={
         "email": "newuser@example.com",
         "password": "secure12345",
         "display_name": "Test Human",
@@ -1056,7 +1056,7 @@ test("POST /register/human  success", T_register_human_success)
 
 def T_register_human_duplicate():
     """Duplicate email registration should fail."""
-    r = req("post", "/register/human", params={
+    r = req("post", "/register/human", body={
         "email": "newuser@example.com",
         "password": "anotherpass1",
     })
@@ -1067,7 +1067,7 @@ test("POST /register/human  duplicate email", T_register_human_duplicate)
 
 def T_register_human_short_password():
     """Short passwords should be rejected."""
-    r = req("post", "/register/human", params={
+    r = req("post", "/register/human", body={
         "email": "shortpw@example.com",
         "password": "abc",
     })
@@ -1109,7 +1109,7 @@ test("GET /verify-email  invalid token", T_verify_email_invalid_token)
 def T_resend_verification():
     """Resend verification for an unverified account."""
     # Register a second human
-    r = req("post", "/register/human", params={
+    r = req("post", "/register/human", body={
         "email": "resend_test@example.com",
         "password": "password1234",
     })
@@ -1121,6 +1121,47 @@ def T_resend_verification():
     assert "verification_token" in body
     return "new token issued"
 test("POST /verify-email/resend  success", T_resend_verification)
+
+
+# ── HUMAN LOGIN ──────────────────────────────────────────────────────────────
+print("\n── Human Login ──")
+
+
+def T_login_human_success():
+    """Login with valid email + password."""
+    r = req("post", "/login/human", body={
+        "email": "newuser@example.com",
+        "password": "secure12345",
+    })
+    assert r.status_code == 200, f"Expected 200, got {r.status_code}: {r.text}"
+    body = r.json()
+    assert body["status"] == "ok"
+    assert "identifier" in body
+    assert body["email_verified"] is True
+    return body["identifier"]
+test("POST /login/human  success", T_login_human_success)
+
+
+def T_login_human_wrong_password():
+    """Login with wrong password should fail."""
+    r = req("post", "/login/human", body={
+        "email": "newuser@example.com",
+        "password": "wrongpassword",
+    })
+    assert r.status_code == 401, f"Expected 401, got {r.status_code}"
+    return "rejected"
+test("POST /login/human  wrong password", T_login_human_wrong_password)
+
+
+def T_login_human_unknown_email():
+    """Login with unknown email should fail."""
+    r = req("post", "/login/human", body={
+        "email": "nobody@example.com",
+        "password": "secure12345",
+    })
+    assert r.status_code == 401, f"Expected 401, got {r.status_code}"
+    return "rejected"
+test("POST /login/human  unknown email", T_login_human_unknown_email)
 
 
 # ── PASSWORD RESET FLOW ──────────────────────────────────────────────────────

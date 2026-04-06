@@ -2966,16 +2966,63 @@ def human_ping(
 
 
 # ---------------------------------------------------------------------------
-# Human email registration + magic link verification
+# Human email registration + login
 # ---------------------------------------------------------------------------
+
+class HumanLoginBody(BaseModel):
+    email: str
+    password: str
+
+class HumanRegisterBody(BaseModel):
+    email: str
+    password: str
+    display_name: Optional[str] = None
+
+
+@app.post("/login/human")
+@limiter.limit("10/minute")
+def login_human(
+    request: Request,
+    body: HumanLoginBody,
+    db=Depends(db_dep),
+):
+    """Authenticate a human with email + password."""
+    email = body.email.strip().lower()[:120]
+    if not email or "@" not in email:
+        raise HTTPException(400, "Valid email is required")
+    if not body.password:
+        raise HTTPException(400, "Password is required")
+
+    row = db.execute(
+        "SELECT identifier, password_hash, email_verified, display_name, cpl_balance, current_streak "
+        "FROM humans WHERE email=?",
+        (email,),
+    ).fetchone()
+    if not row:
+        raise HTTPException(401, "Invalid email or password")
+
+    pw_hash = _hash_password(body.password)
+    if row["password_hash"] != pw_hash:
+        raise HTTPException(401, "Invalid email or password")
+
+    ts = datetime.now(timezone.utc).isoformat()
+    db.execute("UPDATE humans SET last_seen=? WHERE identifier=?", (ts, row["identifier"]))
+
+    return {
+        "status": "ok",
+        "identifier": row["identifier"],
+        "display_name": row["display_name"],
+        "email_verified": bool(row["email_verified"]),
+        "cpl_balance": row["cpl_balance"] or 0,
+        "current_streak": row["current_streak"] or 0,
+    }
+
 
 @app.post("/register/human")
 @limiter.limit("5/minute")
 def register_human(
     request: Request,
-    email: str,
-    password: str,
-    display_name: Optional[str] = None,
+    body: HumanRegisterBody,
     db=Depends(db_dep),
 ):
     """Register a new human account with email + password.
@@ -2983,12 +3030,12 @@ def register_human(
     Sends a magic-link verification token (in response — integrate with
     your email provider to actually send the link).
     """
-    email = email.strip().lower()[:120]
+    email = body.email.strip().lower()[:120]
     if not email or "@" not in email:
         raise HTTPException(400, "Valid email is required")
     _validate_email_not_disposable(email)
 
-    if not password or len(password) < 8:
+    if not body.password or len(body.password) < 8:
         raise HTTPException(400, "Password must be at least 8 characters")
 
     # Check if email already taken
@@ -3001,8 +3048,8 @@ def register_human(
     ts = datetime.now(timezone.utc).isoformat()
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     identifier = f"human_{secrets.token_urlsafe(8)}"
-    dn = display_name.strip()[:30] if display_name else None
-    pw_hash = _hash_password(password)
+    dn = body.display_name.strip()[:30] if body.display_name else None
+    pw_hash = _hash_password(body.password)
     token = generate_magic_token()
     token_expires = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat()
 
