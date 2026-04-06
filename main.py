@@ -3240,28 +3240,23 @@ def confirm_password_reset(
 # Google OAuth
 # ---------------------------------------------------------------------------
 
-if HAS_OAUTH:
+if HAS_OAUTH and GOOGLE_CLIENT_ID:
     oauth = OAuth()
-    if GOOGLE_CLIENT_ID:
-        oauth.register(
-            name='google',
-            client_id=GOOGLE_CLIENT_ID,
-            client_secret=GOOGLE_CLIENT_SECRET,
-            server_metadata_url='https://accounts.google.com/.well-known/openid-configuration',
-            client_kwargs={'scope': 'openid email profile'},
-        )
+    oauth.register(
+        name='google',
+        client_id=GOOGLE_CLIENT_ID,
+        client_secret=GOOGLE_CLIENT_SECRET,
+        server_metadata_url='https://accounts.google.com/.well-known/openid-configuration',
+        client_kwargs={'scope': 'openid email profile'},
+    )
 
     @app.get("/auth/google")
     async def google_login(request: Request):
-        if not GOOGLE_CLIENT_ID:
-            raise HTTPException(501, "Google OAuth is not configured")
         redirect_uri = request.url_for('google_callback')
         return await oauth.google.authorize_redirect(request, redirect_uri)
 
     @app.get("/auth/google/callback")
     async def google_callback(request: Request, db=Depends(db_dep)):
-        if not GOOGLE_CLIENT_ID:
-            raise HTTPException(501, "Google OAuth is not configured")
         token = await oauth.google.authorize_access_token(request)
         user_info = token.get('userinfo')
         if not user_info or 'email' not in user_info:
@@ -3290,6 +3285,19 @@ if HAS_OAUTH:
 
         resp = RedirectResponse(url=f"/dashboard?welcome=true&cpl_human={identifier}")
         return resp
+
+else:
+    @app.get("/auth/google")
+    async def google_login_unavailable(request: Request):
+        raise HTTPException(
+            501,
+            "Google OAuth is not configured. Set GOOGLE_CLIENT_ID and "
+            "GOOGLE_CLIENT_SECRET environment variables, and install authlib.",
+        )
+
+    @app.get("/auth/google/callback")
+    async def google_callback_unavailable(request: Request):
+        raise HTTPException(501, "Google OAuth is not configured.")
 
 
 # ---------------------------------------------------------------------------
