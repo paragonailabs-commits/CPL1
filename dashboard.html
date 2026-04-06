@@ -2149,6 +2149,22 @@ startRefresh();
 </div>
 
 <script>
+// === CPL CONFIG ===
+const API_BASE = "https://cpl-api-1e5y.onrender.com";   // Your Render backend
+
+// Helper to make API calls
+async function apiCall(endpoint, options = {}) {
+  const url = API_BASE + (endpoint.startsWith('/') ? endpoint : '/' + endpoint);
+  const response = await fetch(url, {
+    ...options,
+    headers: {
+      'Content-Type': 'application/json',
+      ...options.headers
+    }
+  });
+  return response;
+}
+
 /* ── Claim My Agent UI logic ──────────────────────────────────────────────── */
 function openClaimModal() {
   document.getElementById('claim-modal').classList.add('open');
