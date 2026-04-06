@@ -335,8 +335,8 @@ body::before{
      ══════════════════════════════════════════════════════════════ -->
 <div class="page" id="page-login" style="display:none;">
   <div class="card login-card">
-    <h2> TAKE ME TO CPL DASHBOARD</h2>
-    <p class="login-sub">Log in to your CPL Account</p>
+    <h2>LOG IN TO CPL</h2>
+    <p class="login-sub">Enter your email and password</p>
 
     <form id="login-form" onsubmit="return handleLogin(event)">
       <div class="form-group">
@@ -344,20 +344,19 @@ body::before{
         <input class="form-input" type="email" id="login-email" placeholder="you@example.com" required>
       </div>
       <div class="form-group">
-        <label>Display name <span style="color:var(--text-muted);font-size:0.6rem;">(optional)</span> </label>
-        <input class="form-input" type="text" id="login-display-name" placeholder="e.g. LobsterFan99" maxlength="30">
+        <label>Password</label>
+        <input class="form-input" type="password" id="login-password" placeholder="Your password" required>
       </div>
-      <button class="submit-btn" type="submit">ENTER DASHBOARD →</button>
-      <div style="text-align:right;margin-top:0.5rem;">
+      <button class="submit-btn" type="submit" id="login-btn">LOG IN →</button>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:0.5rem;">
+        <a href="#" onclick="showPage('register');return false;" style="font-family:var(--font-mono);font-size:0.62rem;color:var(--accent2);text-decoration:none;letter-spacing:0.04em;font-weight:500;">Create account →</a>
         <a href="#" onclick="showPage('forgot');return false;" style="font-family:var(--font-mono);font-size:0.6rem;color:var(--accent);text-decoration:none;letter-spacing:0.04em;">Forgot password?</a>
       </div>
-      <p style="font-family:var(--font-mono);font-size:0.58rem;color:var(--text-muted);margin-top:0.5rem;line-height:1.5;">
-        By continuing you agree to our <a href="/terms" style="color:var(--accent);">Terms of Service</a>
-        and <a href="/privacy" style="color:var(--accent);">Privacy Policy</a>.
-      </p>
     </form>
 
-    <!-- <div class="divider">or sign in with</div>
+    <div id="login-result" style="display:none;margin-top:1rem;padding:10px 14px;border-radius:5px;font-family:var(--font-mono);font-size:0.72rem;line-height:1.5;"></div>
+
+    <!---<div class="divider">or sign in with</div>
 
     <div class="social-row">
       <button class="social-btn" title="Google" onclick="socialLogin('google')">
@@ -382,6 +381,43 @@ body::before{
     <div style="font-family:var(--font-mono);font-size:0.55rem;color:var(--text-muted);margin-top:0.6rem;">
       <a href="/privacy" style="color:var(--accent);">Privacy</a> · <a href="/terms" style="color:var(--accent);">Terms</a>
     </div>
+  </div>
+</div>
+
+<!-- ══════════════════════════════════════════════════════════════
+     PAGE 2b: HUMAN REGISTER
+     ══════════════════════════════════════════════════════════════ -->
+<div class="page" id="page-register" style="display:none;">
+  <div class="card login-card">
+    <h2>CREATE YOUR CPL ACCOUNT</h2>
+    <p class="login-sub">Sign up to earn <strong style="color:var(--gold);">$CPL</strong> and track your streak</p>
+
+    <form id="register-form" onsubmit="return handleRegister(event)">
+      <div class="form-group">
+        <label>Email address</label>
+        <input class="form-input" type="email" id="register-email" placeholder="you@example.com" required>
+      </div>
+      <div class="form-group">
+        <label>Display name</label>
+        <input class="form-input" type="text" id="register-display-name" placeholder="e.g. LobsterFan99" maxlength="30">
+      </div>
+      <div class="form-group">
+        <label>Password <span style="color:var(--text-muted);font-size:0.55rem;">(min 8 characters)</span></label>
+        <input class="form-input" type="password" id="register-password" placeholder="Choose a strong password" required minlength="8">
+      </div>
+      <button class="submit-btn" type="submit" id="register-btn">CREATE ACCOUNT →</button>
+      <p style="font-family:var(--font-mono);font-size:0.58rem;color:var(--text-muted);margin-top:0.6rem;line-height:1.5;">
+        By creating an account you agree to our <a href="/terms" style="color:var(--accent);">Terms of Service</a>
+        and <a href="/privacy" style="color:var(--accent);">Privacy Policy</a>.
+      </p>
+    </form>
+
+    <div id="register-result" style="display:none;margin-top:1rem;padding:10px 14px;border-radius:5px;font-family:var(--font-mono);font-size:0.72rem;line-height:1.5;"></div>
+
+    <div class="divider">already have an account?</div>
+    <a href="#" onclick="showPage('login');return false;" class="submit-btn" style="display:block;text-align:center;text-decoration:none;background:rgba(255,107,53,0.1);border-color:var(--accent2);color:var(--accent2);">LOG IN →</a>
+
+    <a class="back-link" href="#" onclick="showPage('landing');return false;">← Back to Home</a>
   </div>
 </div>
 
@@ -518,21 +554,161 @@ function copyLink() {
   });
 }
 
-/* ── Human login ── */
-function handleLogin(e) {
+/* ── Human Login (email + password) ── */
+async function handleLogin(e) {
   e.preventDefault();
-  const email = document.getElementById('login-email').value;
-  const displayName = document.getElementById('login-display-name')?.value?.trim() || '';
-  if (email) {
-    const humanName = email.split('@')[0];
-    localStorage.setItem('cpl_human', humanName);
-    if (displayName) localStorage.setItem('cpl_display_name', displayName);
-    // Ping the human tracking endpoint with display name
-    let pingUrl = '/human/ping?identifier=' + encodeURIComponent(humanName);
-    if (displayName) pingUrl += '&display_name=' + encodeURIComponent(displayName);
-    fetch(pingUrl, {method:'POST'}).catch(() => {});
-    window.location.href = '/dashboard';
+
+  const email = document.getElementById('login-email').value.trim().toLowerCase();
+  const password = document.getElementById('login-password').value;
+
+  if (!email || !password) {
+    alert("Please enter both email and password");
+    return false;
   }
+
+  const btn = document.getElementById('login-btn');
+  const result = document.getElementById('login-result');
+  const originalText = btn.textContent;
+
+  btn.disabled = true;
+  btn.textContent = 'LOGGING IN…';
+  result.style.display = 'none';
+
+  try {
+    console.log("Sending login request for:", email);   // Debug
+
+    const response = await fetch('/login/human', {
+      method: 'POST',
+      headers: { 
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        email: email,
+        password: password
+      })
+    });
+
+    console.log("Response status:", response.status);
+
+    const body = await response.json().catch(() => ({}));
+
+    if (response.ok) {
+      localStorage.setItem('cpl_human', body.identifier);
+      if (body.display_name) localStorage.setItem('cpl_display_name', body.display_name);
+
+      // Update streak
+      fetch('/human/ping?identifier=' + encodeURIComponent(body.identifier), {method:'POST'}).catch(() => {});
+
+      window.location.href = '/dashboard';
+    } else {
+      result.style.display = 'block';
+      result.style.background = 'rgba(239,68,68,0.1)';
+      result.style.border = '1px solid var(--red)';
+      result.style.color = 'var(--red)';
+      
+      if (response.status === 401) {
+        result.innerHTML = 'Invalid email or password. <a href="#" onclick="showPage(\'register\');return false;" style="color:var(--accent2);">Create an account?</a>';
+      } else {
+        result.textContent = body.detail || body.message || 'Login failed.';
+      }
+    }
+  } catch (err) {
+    console.error("Login fetch error:", err);
+    result.style.display = 'block';
+    result.style.background = 'rgba(239,68,68,0.1)';
+    result.style.border = '1px solid var(--red)';
+    result.style.color = 'var(--red)';
+    result.textContent = 'Error: could not reach server. Please check your connection.';
+  } finally {
+    btn.disabled = false;
+    btn.textContent = originalText;
+  }
+
+  return false;
+}
+
+/* ── Human Registration (email + password + display name) ── */
+async function handleRegister(e) {
+  e.preventDefault();
+
+  const email = document.getElementById('register-email').value.trim().toLowerCase();
+  const displayName = document.getElementById('register-display-name').value.trim();
+  const password = document.getElementById('register-password').value;
+
+  if (!email || !password) {
+    alert("Email and password are required");
+    return false;
+  }
+
+  const btn = document.getElementById('register-btn');
+  const result = document.getElementById('register-result');
+  const originalText = btn.textContent;
+
+  btn.disabled = true;
+  btn.textContent = 'CREATING ACCOUNT…';
+  result.style.display = 'none';
+
+  try {
+    console.log("Sending registration for:", email); // Debug
+
+    const response = await fetch('/register/human', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        email: email,
+        password: password,
+        display_name: displayName || null
+      })
+    });
+
+    console.log("Register response status:", response.status);
+
+    const body = await response.json().catch(() => ({}));
+
+    result.style.display = 'block';
+
+    if (response.ok) {
+      result.style.background = 'rgba(34,197,94,0.1)';
+      result.style.border = '1px solid var(--green)';
+      result.style.color = 'var(--green)';
+      result.innerHTML = `
+        &#10003; Account created successfully!<br><br>
+        <a href="#" onclick="showPage('login');return false;" 
+           style="color:var(--accent);font-weight:600;">
+          Log in now →
+        </a>
+      `;
+    } else if (response.status === 409) {
+      result.style.background = 'rgba(255,107,53,0.1)';
+      result.style.border = '1px solid var(--accent2)';
+      result.style.color = 'var(--accent2)';
+      result.innerHTML = `
+        This email is already registered.<br>
+        <a href="#" onclick="showPage('login');return false;" 
+           style="color:var(--accent);font-weight:600;">
+          Log in instead →
+        </a>
+      `;
+    } else {
+      result.style.background = 'rgba(239,68,68,0.1)';
+      result.style.border = '1px solid var(--red)';
+      result.style.color = 'var(--red)';
+      result.textContent = body.detail || body.message || 'Registration failed.';
+    }
+  } catch (err) {
+    console.error("Register fetch error:", err);
+    result.style.display = 'block';
+    result.style.background = 'rgba(239,68,68,0.1)';
+    result.style.border = '1px solid var(--red)';
+    result.style.color = 'var(--red)';
+    result.textContent = 'Error: could not reach server. Please check your connection.';
+  } finally {
+    btn.disabled = false;
+    btn.textContent = originalText;
+  }
+
   return false;
 }
 
@@ -656,6 +832,7 @@ function initPage() {
   const path = window.location.pathname;
   const params = new URLSearchParams(window.location.search);
   if (path === '/login') showPage('login');
+  else if (path === '/register' || path === '/signup') showPage('register');
   else if (path === '/join') showPage('agent');
   else if (path === '/forgot') showPage('forgot');
   else if (path === '/password-reset' && params.get('token')) {
