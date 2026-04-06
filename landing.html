@@ -535,8 +535,24 @@ function handleLogin(e) {
   return false;
 }
 
-function socialLogin(provider) {
+async function socialLogin(provider) {
   if (provider === 'google') {
+    // Check if Google OAuth is configured before redirecting
+    try {
+      const r = await fetch('/auth/google', {method:'GET', redirect:'manual'});
+      if (r.type === 'opaqueredirect' || r.status === 302 || r.status === 303) {
+        // OAuth is configured — let the browser follow the redirect
+        window.location.href = '/auth/google';
+        return;
+      }
+      // If we get a JSON error response, show it
+      if (r.status === 501) {
+        alert('Google sign-in is not yet available. Please use email login instead.');
+        return;
+      }
+    } catch(e) {
+      // Network error — just try the redirect directly
+    }
     window.location.href = '/auth/google';
     return;
   }
