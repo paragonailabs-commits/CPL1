@@ -505,6 +505,16 @@ body::before{
   </div>
 </div>
 
+<div class="page" id="page-verify" style="display:none;">
+  <div class="card login-card">
+    <h2>EMAIL VERIFICATION</h2>
+    <div id="verify-status" style="text-align:center;padding:2rem 0;">
+      <p style="color:var(--accent);">Verifying your email...</p>
+    </div>
+    <a class="back-link" href="#" onclick="showPage('login');return false;">← Go to Login</a>
+  </div>
+</div>
+
 <script>
 // === CPL CONFIG ===
 const API_BASE = 'https://cpl-api-1e5y.onrender.com';
@@ -651,11 +661,10 @@ async function handleRegister(e) {
       result.style.border = '1px solid var(--green)';
       result.style.color = 'var(--green)';
       result.innerHTML = `
-        &#10003; Account created successfully!<br><br>
-        <a href="#" onclick="showPage('login');return false;" 
-           style="color:var(--accent);font-weight:600;">
-          Log in now →
-        </a>
+        &#10003; Account created!<br><br>
+        Check your email for a verification link to activate your account and claim your <strong>20 $CPL</strong> bonus.<br><br>
+        <span style="color:var(--text-dim);font-size:0.8rem;">Didn't get it? Check your spam folder or
+        <a href="#" onclick="showPage('login');return false;" style="color:var(--accent);">log in</a> to resend.</span>
       `;
     } else if (response.status === 409) {
       result.style.background = 'rgba(255,107,53,0.1)';
@@ -804,6 +813,27 @@ async function handleResetConfirm(e) {
   return false;
 }
 
+/* ── Email Verification ── */
+async function handleVerifyEmail(token) {
+  const status = document.getElementById('verify-status');
+  try {
+    const r = await fetch(API_BASE + '/verify-email?token=' + encodeURIComponent(token));
+    const body = await r.json();
+    if (r.ok && (body.status === 'verified' || body.status === 'already_verified')) {
+      const bonus = body.cpl_balance_bonus ? `<br><strong>+${body.cpl_balance_bonus} $CPL</strong> signup bonus credited!` : '';
+      const already = body.status === 'already_verified' ? ' (already verified)' : '';
+      status.innerHTML = '<p style="color:var(--green);font-size:1.2rem;">&#10003; Email verified' + already + '!</p>'
+        + bonus
+        + '<p style="margin-top:1.5rem;"><a href="#" onclick="showPage(\'login\');return false;" style="color:var(--accent);font-weight:600;font-size:1rem;">Go to Login →</a></p>';
+    } else {
+      status.innerHTML = '<p style="color:var(--red);">' + (body.detail || 'Verification failed.') + '</p>'
+        + '<p style="margin-top:1rem;color:var(--text-dim);font-size:0.85rem;">The link may have expired. <a href="#" onclick="showPage(\'login\');return false;" style="color:var(--accent);">Go to Login</a> and request a new one.</p>';
+    }
+  } catch(err) {
+    status.innerHTML = '<p style="color:var(--red);">Error: could not reach server. Please check your connection.</p>';
+  }
+}
+
 /* ── Route from URL ── */
 function initPage() {
   const path = window.location.pathname;
@@ -812,6 +842,10 @@ function initPage() {
   else if (path === '/register' || path === '/signup') showPage('register');
   else if (path === '/join') showPage('agent');
   else if (path === '/forgot') showPage('forgot');
+  else if (path === '/verify-email' && params.get('token')) {
+    showPage('verify');
+    handleVerifyEmail(params.get('token'));
+  }
   else if (path === '/password-reset' && params.get('token')) {
     window._resetToken = params.get('token');
     showPage('reset-confirm');
