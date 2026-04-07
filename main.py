@@ -3058,8 +3058,8 @@ def register_human(
            (identifier, email, last_seen, current_streak, last_visit_date,
             last_rewarded_date, cpl_balance, display_name, password_hash,
             email_verified, verification_token, verification_token_expires_at)
-           VALUES (?, ?, ?, 1, ?, ?, 0, ?, ?, 0, ?, ?)""",
-        (identifier, email, ts, today, today, dn, pw_hash, token, token_expires),
+           VALUES (?, ?, ?, 1, ?, ?, 0, ?, ?, ?, ?, ?)""",
+        (identifier, email, ts, today, today, dn, pw_hash, False, token, token_expires),
     )
 
     return {
@@ -3114,7 +3114,7 @@ def verify_email(
 
     identifier = row["identifier"]
     db.execute(
-        "UPDATE humans SET email_verified=1, verification_token=NULL, "
+        "UPDATE humans SET email_verified=TRUE, verification_token=NULL, "
         "verification_token_expires_at=NULL WHERE identifier=?",
         (identifier,),
     )
@@ -3317,7 +3317,7 @@ if HAS_OAUTH and GOOGLE_CLIENT_ID:
         existing = db.execute("SELECT identifier FROM humans WHERE email=?", (email,)).fetchone()
         if existing:
             identifier = existing["identifier"]
-            db.execute("UPDATE humans SET last_seen=?, email_verified=1 WHERE identifier=?", (ts, identifier))
+            db.execute("UPDATE humans SET last_seen=?, email_verified=TRUE WHERE identifier=?", (ts, identifier))
         else:
             identifier = f"human_{secrets.token_urlsafe(8)}"
             dn = (name or email.split('@')[0])[:30]
@@ -3325,8 +3325,8 @@ if HAS_OAUTH and GOOGLE_CLIENT_ID:
                 """INSERT INTO humans
                    (identifier, email, last_seen, current_streak, last_visit_date,
                     last_rewarded_date, cpl_balance, display_name, email_verified)
-                   VALUES (?, ?, ?, 1, ?, ?, 20, ?, 1)""",
-                (identifier, email, ts, today, today, dn),
+                   VALUES (?, ?, ?, 1, ?, ?, 20, ?, ?)""",
+                (identifier, email, ts, today, today, dn, True),
             )
             mint_cpl(db, 20, "google_signup_bonus", to_entity_id=identifier, entity_type="human")
 
