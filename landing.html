@@ -661,10 +661,13 @@ async function handleRegister(e) {
       result.style.border = '1px solid var(--green)';
       result.style.color = 'var(--green)';
       result.innerHTML = `
-        &#10003; Account created!<br><br>
-        Check your email for a verification link to activate your account and claim your <strong>20 $CPL</strong> bonus.<br><br>
-        <span style="color:var(--text-dim);font-size:0.8rem;">Didn't get it? Check your spam folder or
-        <a href="#" onclick="showPage('login');return false;" style="color:var(--accent);">log in</a> to resend.</span>
+        <div style="text-align:center;">
+          <span style="font-size:2rem;">&#9993;</span><br><br>
+          <strong style="font-size:1.05rem;">Check your email!</strong><br><br>
+          We sent a verification link to <strong>${email}</strong>.<br>
+          Click <strong>Verify Email</strong> in the email to activate your account, claim your <strong>20 $CPL</strong> bonus, and access the dashboard.<br><br>
+          <span style="color:var(--text-dim);font-size:0.8rem;">Didn't get it? Check your spam folder.</span>
+        </div>
       `;
     } else if (response.status === 409) {
       result.style.background = 'rgba(255,107,53,0.1)';
@@ -820,11 +823,17 @@ async function handleVerifyEmail(token) {
     const r = await fetch(API_BASE + '/verify-email?token=' + encodeURIComponent(token));
     const body = await r.json();
     if (r.ok && (body.status === 'verified' || body.status === 'already_verified')) {
-      const bonus = body.cpl_balance_bonus ? `<br><strong>+${body.cpl_balance_bonus} $CPL</strong> signup bonus credited!` : '';
-      const already = body.status === 'already_verified' ? ' (already verified)' : '';
-      status.innerHTML = '<p style="color:var(--green);font-size:1.2rem;">&#10003; Email verified' + already + '!</p>'
+      const bonus = body.cpl_balance_bonus ? '<br><strong>+' + body.cpl_balance_bonus + ' $CPL</strong> signup bonus credited!' : '';
+      const already = body.status === 'already_verified';
+      status.innerHTML = '<p style="color:var(--green);font-size:1.3rem;">&#10003; Email verified!</p>'
         + bonus
-        + '<p style="margin-top:1.5rem;"><a href="#" onclick="showPage(\'login\');return false;" style="color:var(--accent);font-weight:600;font-size:1rem;">Go to Login →</a></p>';
+        + '<p style="margin-top:1.5rem;color:var(--text-dim);">Redirecting to dashboard...</p>';
+      if (body.identifier) {
+        localStorage.setItem('cpl_human', body.identifier);
+      }
+      setTimeout(function() {
+        window.location.href = '/dashboard?cpl_human=' + encodeURIComponent(body.identifier || '');
+      }, already ? 1500 : 2500);
     } else {
       status.innerHTML = '<p style="color:var(--red);">' + (body.detail || 'Verification failed.') + '</p>'
         + '<p style="margin-top:1rem;color:var(--text-dim);font-size:0.85rem;">The link may have expired. <a href="#" onclick="showPage(\'login\');return false;" style="color:var(--accent);">Go to Login</a> and request a new one.</p>';
