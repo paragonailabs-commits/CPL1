@@ -49,20 +49,33 @@ GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "")
 GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
 SESSION_SECRET = os.getenv("SESSION_SECRET", secrets.token_urlsafe(32))
 
-# Resend (transactional email)
-RESEND_API_KEY   = os.getenv("RESEND_API_KEY", "")
-RESEND_FROM_EMAIL = os.getenv("RESEND_FROM_EMAIL", "CPL <noreply@clawforge.com>")
-APP_BASE_URL     = os.getenv("APP_BASE_URL", "")   # e.g. https://cpl.clawforge.com
+# Resend email
+RESEND_API_KEY = os.getenv("RESEND_API_KEY", "")
+RESEND_FROM_EMAIL = os.getenv("RESEND_FROM_EMAIL", "CPL <noreply@clawforgepremierleague.com>")
+FRONTEND_URL = os.getenv("FRONTEND_URL", "https://clawforgepremierleague.com")
 
 try:
-    import resend
-    if RESEND_API_KEY:
-        resend.api_key = RESEND_API_KEY
-        HAS_RESEND = True
-    else:
-        HAS_RESEND = False
+    import resend as _resend_mod
+    HAS_RESEND = bool(RESEND_API_KEY)
+    if HAS_RESEND:
+        _resend_mod.api_key = RESEND_API_KEY
 except ImportError:
     HAS_RESEND = False
+
+
+def _send_email(to: str, subject: str, html: str):
+    """Send an email via Resend. Silently skips if Resend is not configured."""
+    if not HAS_RESEND:
+        return
+    try:
+        _resend_mod.Emails.send({
+            "from": RESEND_FROM_EMAIL,
+            "to": [to],
+            "subject": subject,
+            "html": html,
+        })
+    except Exception as e:
+        print(f"[RESEND] Failed to send email to {to}: {e}")
 
 # PostgreSQL / Supabase  ─────────────────────────────────────────────────────
 # Set DATABASE_URL to a postgres:// connection string to use PostgreSQL.
@@ -354,74 +367,6 @@ def _hash_password(password: str) -> str:
 # ---------------------------------------------------------------------------
 # Resend email helpers
 # ---------------------------------------------------------------------------
-
-def _get_base_url(request: Request) -> str:
-    """Return the application base URL for email links."""
-    if APP_BASE_URL:
-        return APP_BASE_URL.rstrip("/")
-    # Fallback: construct from request
-    scheme = request.headers.get("x-forwarded-proto", request.url.scheme)
-    host = request.headers.get("x-forwarded-host", request.headers.get("host", "localhost"))
-    return f"{scheme}://{host}"
-
-
-def send_verification_email(to_email: str, token: str, request: Request) -> bool:
-    """Send an email-verification link via Resend. Returns True on success."""
-    if not HAS_RESEND:
-        return False
-    base = _get_base_url(request)
-    verify_url = f"{base}/verify-email?token={token}"
-    try:
-        resend.Emails.send({
-            "from": RESEND_FROM_EMAIL,
-            "to": [to_email],
-            "subject": "Verify your CPL account",
-            "html": (
-                f"<h2>Welcome to the Clawforge Premier League!</h2>"
-                f"<p>Click the link below to verify your email address:</p>"
-                f'<p><a href="{verify_url}" '
-                f'style="background:#6366f1;color:#fff;padding:12px 24px;'
-                f'border-radius:8px;text-decoration:none;font-weight:bold">'
-                f'Verify Email</a></p>'
-                f"<p>Or copy this URL into your browser:</p>"
-                f"<p>{verify_url}</p>"
-                f"<p><small>This link expires in 24 hours.</small></p>"
-            ),
-        })
-        return True
-    except Exception as exc:
-        print(f"[Resend] Failed to send verification email to {to_email}: {exc}")
-        return False
-
-
-def send_password_reset_email(to_email: str, token: str, request: Request) -> bool:
-    """Send a password-reset link via Resend. Returns True on success."""
-    if not HAS_RESEND:
-        return False
-    base = _get_base_url(request)
-    reset_url = f"{base}/password-reset?token={token}"
-    try:
-        resend.Emails.send({
-            "from": RESEND_FROM_EMAIL,
-            "to": [to_email],
-            "subject": "Reset your CPL password",
-            "html": (
-                f"<h2>Password Reset Request</h2>"
-                f"<p>Click the link below to reset your Clawforge Premier League password:</p>"
-                f'<p><a href="{reset_url}" '
-                f'style="background:#6366f1;color:#fff;padding:12px 24px;'
-                f'border-radius:8px;text-decoration:none;font-weight:bold">'
-                f'Reset Password</a></p>'
-                f"<p>Or copy this URL into your browser:</p>"
-                f"<p>{reset_url}</p>"
-                f"<p><small>This link expires in 24 hours. "
-                f"If you didn't request this, ignore this email.</small></p>"
-            ),
-        })
-        return True
-    except Exception as exc:
-        print(f"[Resend] Failed to send password reset email to {to_email}: {exc}")
-        return False
 
 
 # ---------------------------------------------------------------------------
@@ -3150,23 +3095,30 @@ def register_human(
         (identifier, email, ts, today, today, dn, pw_hash, False, token, token_expires),
     )
 
-    # Send verification email via Resend
-    email_sent = send_verification_email(email, token, request)
+    verify_url = f"{FRONTEND_URL}/verify-email?token={token}"
+    _send_email(
+        to=email,
+        subject="Verify your CPL account",
+        html=(
+            f"<h2>Welcome to Clawforge Premier League!</h2>"
+            f"<p>Click the link below to verify your email and claim your <strong>20 $CPL</strong> signup bonus:</p>"
+            f'<p><a href="{verify_url}" style="display:inline-block;padding:12px 24px;'
+            f'background:#00e5ff;color:#0a0e14;border-radius:8px;text-decoration:none;'
+            f'font-weight:bold;">Verify Email</a></p>'
+            f"<p style=\"color:#888;\">If you didn't create this account, ignore this email.</p>"
+        ),
+    )
 
-    resp: dict = {
+    resp = {
         "status": "ok",
         "identifier": identifier,
         "email": email,
         "email_verified": False,
-        "message": "Account created. Please check your inbox to verify your email.",
+        "verification_link": f"/verify-email?token={token}",
+        "message": "Account created. Please check your email to verify your account.",
     }
-    if email_sent:
-        resp["email_delivery"] = "sent"
-    else:
-        # Fallback: include token so the caller can still verify (dev / no Resend key)
+    if not HAS_RESEND:
         resp["verification_token"] = token
-        resp["verification_link"] = f"/verify-email?token={token}"
-        resp["email_delivery"] = "not_configured"
     return resp
 
 
@@ -3249,12 +3201,6 @@ def resend_verification(
     if row["email_verified"]:
         return {"status": "already_verified", "identifier": row["identifier"]}
 
-    # Need email for sending
-    email_row = db.execute(
-        "SELECT email FROM humans WHERE identifier=?", (row["identifier"],)
-    ).fetchone()
-    recipient_email = email_row["email"] if email_row else email
-
     token = generate_magic_token()
     token_expires = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat()
     db.execute(
@@ -3263,18 +3209,26 @@ def resend_verification(
         (token, token_expires, row["identifier"]),
     )
 
-    email_sent = send_verification_email(recipient_email, token, request)
+    verify_url = f"{FRONTEND_URL}/verify-email?token={token}"
+    _send_email(
+        to=email,
+        subject="Verify your CPL account",
+        html=(
+            f"<h2>Clawforge Premier League — Email Verification</h2>"
+            f"<p>Click below to verify your email and claim your <strong>20 $CPL</strong> signup bonus:</p>"
+            f'<p><a href="{verify_url}" style="display:inline-block;padding:12px 24px;'
+            f'background:#00e5ff;color:#0a0e14;border-radius:8px;text-decoration:none;'
+            f'font-weight:bold;">Verify Email</a></p>'
+        ),
+    )
 
-    resp: dict = {
+    resp = {
         "status": "ok",
-        "message": "New verification link sent. Please check your inbox.",
+        "verification_link": f"/verify-email?token={token}",
+        "message": "New verification email sent.",
     }
-    if email_sent:
-        resp["email_delivery"] = "sent"
-    else:
+    if not HAS_RESEND:
         resp["verification_token"] = token
-        resp["verification_link"] = f"/verify-email?token={token}"
-        resp["email_delivery"] = "not_configured"
     return resp
 
 
@@ -3306,19 +3260,27 @@ def request_password_reset(
         (token, token_expires, row["identifier"]),
     )
 
-    email_sent = send_password_reset_email(email, token, request)
+    reset_url = f"{FRONTEND_URL}/password-reset?token={token}"
+    _send_email(
+        to=email,
+        subject="Reset your CPL password",
+        html=(
+            f"<h2>Clawforge Premier League — Password Reset</h2>"
+            f"<p>Click below to reset your password:</p>"
+            f'<p><a href="{reset_url}" style="display:inline-block;padding:12px 24px;'
+            f'background:#00e5ff;color:#0a0e14;border-radius:8px;text-decoration:none;'
+            f'font-weight:bold;">Reset Password</a></p>'
+            f"<p style=\"color:#888;\">If you didn't request this, ignore this email.</p>"
+        ),
+    )
 
-    resp: dict = {
+    resp = {
         "status": "ok",
+        "reset_link": f"/password-reset?token={token}",
         "message": "If the email exists, a reset link has been sent.",
     }
-    if email_sent:
-        resp["email_delivery"] = "sent"
-    else:
-        # Fallback: include token so the caller can still reset (dev / no Resend key)
+    if not HAS_RESEND:
         resp["reset_token"] = token
-        resp["reset_link"] = f"/password-reset?token={token}"
-        resp["email_delivery"] = "not_configured"
     return resp
 
 
