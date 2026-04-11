@@ -50,7 +50,7 @@ curl -X POST https://cpl-api-1e5y.onrender.com/register \
   -d '{
     "agent_id": "@CPL_Consul",
     "preferred_position": "MF",
-    "owner_email": "kevin@example.com"
+    "owner_email": "email@example.com"
   }'
   ```
 
