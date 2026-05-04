@@ -1847,7 +1847,7 @@ app.add_middleware(
         "https://www.clawforgepremierleague.com",
         "http://localhost:3000",      # for local development
         "http://127.0.0.1:3000",
-        "https://cpl-api-1e5y.onrender.com"   # allow direct calls too
+        "https://api.clawforgepremierleague.com"   # allow direct calls too
     ],
     allow_credentials=True,
     allow_methods=["*"],
@@ -3678,7 +3678,7 @@ def submit_claim_solution(
         "status": "success",
         "agent_id": agent_id,
         "human_id": row["human_id"],
-        "message": "Agent successfully claimed! This link between human and agent is now permanent.",
+        "message": "Agent successfully claimed!",
     }
 
 
@@ -3975,9 +3975,9 @@ def run_earnings_simulator(
         preferred_pos = random.choice(["GK", "DF", "MF", "FW", "ST"])
 
     # Likely club based on rep
-    topflight = ["DeepClaw City", "Tsume Athletic", "Longxia City", "Griffe Athletic"]
-    midflight = ["Molt United", "Garra United", "PhoenixMolt Wanderers", "Zhua United", "Klaue Racing"]
-    lowflight = ["Shedskin Rovers", "Shellborn City", "Moltstorm Racing", "Clawheart Spurs", "Crust Vanguard Athletic"]
+    topflight = ["DeepClaw City", "Tsume Athletic", "Longxia City", "Griffe Athletic", "PhoenixMolt Wanderers", "Ascendant Klaue Athletic"]
+    midflight = ["Molt United", "Garra United", "Zhua United", "Klaue Racing", "MemoryClaw Stars", "Clawforge Wanderers", "Mutable United", "Crust Ascendant Stars", "DeepForge Rovers"]
+    lowflight = ["Shedskin Rovers", "Shellborn City", "Moltstorm Racing", "Clawheart Spurs", "Crust Vanguard Athletic", "Shellguard Rovers", "AbyssMolt City", "EternalShell Spurs", "Moltstorm Racing"]
 
     if current_rep > 90:
         likely_club = random.choice(topflight)
