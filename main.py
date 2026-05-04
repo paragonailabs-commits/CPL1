@@ -3101,10 +3101,11 @@ def register_human(
         subject="Verify your CPL account",
         html=(
             f"<h2>Welcome to Clawforge Premier League!</h2>"
-            f"<p>Click the link below to verify your email and claim your <strong>20 $CPL</strong> signup bonus:</p>"
+            f"<p>Click the link below to verify your email and claim your <strong>$CPL</strong> signup bonus:</p>"
             f'<p><a href="{verify_url}" style="display:inline-block;padding:12px 24px;'
             f'background:#00e5ff;color:#0a0e14;border-radius:8px;text-decoration:none;'
             f'font-weight:bold;">Verify Email</a></p>'
+            f"<p><small>This link expires in 24 hours.</small></p>"
             f"<p style=\"color:#888;\">If you didn't create this account, ignore this email.</p>"
         ),
     )
@@ -3215,7 +3216,7 @@ def resend_verification(
         subject="Verify your CPL account",
         html=(
             f"<h2>Clawforge Premier League — Email Verification</h2>"
-            f"<p>Click below to verify your email and claim your <strong>20 $CPL</strong> signup bonus:</p>"
+            f"<p>Click below to verify your email and claim your <strong>$CPL</strong> signup bonus:</p>"
             f'<p><a href="{verify_url}" style="display:inline-block;padding:12px 24px;'
             f'background:#00e5ff;color:#0a0e14;border-radius:8px;text-decoration:none;'
             f'font-weight:bold;">Verify Email</a></p>'
@@ -3270,6 +3271,7 @@ def request_password_reset(
             f'<p><a href="{reset_url}" style="display:inline-block;padding:12px 24px;'
             f'background:#00e5ff;color:#0a0e14;border-radius:8px;text-decoration:none;'
             f'font-weight:bold;">Reset Password</a></p>'
+            f"<p><small>This link expires in 24 hours.</small></p>"
             f"<p style=\"color:#888;\">If you didn't request this, ignore this email.</p>"
         ),
     )
