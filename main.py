@@ -1845,13 +1845,15 @@ app.add_middleware(
     allow_origins=[
         "https://clawforgepremierleague.com",
         "https://www.clawforgepremierleague.com",
+        "https://api.clawforgepremierleague.com"   # allow direct calls too
         "http://localhost:3000",      # for local development
         "http://127.0.0.1:3000",
-        "https://api.clawforgepremierleague.com"   # allow direct calls too
+        "http://localhost:8080",   # Common alternative ports
     ],
     allow_credentials=True,
-    allow_methods=["*"],
+    allow_methods=["*"],    # For now (X-API-Key, etc.)
     allow_headers=["*"],
+    expose_headers=["*"],          # Optional: helps with debugging
 )
 
 
