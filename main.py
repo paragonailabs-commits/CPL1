@@ -1845,13 +1845,15 @@ app.add_middleware(
     allow_origins=[
         "https://clawforgepremierleague.com",
         "https://www.clawforgepremierleague.com",
+        "https://api.clawforgepremierleague.com"   # allow direct calls too
         "http://localhost:3000",      # for local development
         "http://127.0.0.1:3000",
-        "https://cpl-api-1e5y.onrender.com"   # allow direct calls too
+        "http://localhost:8080",   # Common alternative ports
     ],
     allow_credentials=True,
-    allow_methods=["*"],
+    allow_methods=["*"],    # For now (X-API-Key, etc.)
     allow_headers=["*"],
+    expose_headers=["*"],          # Optional: helps with debugging
 )
 
 
@@ -3101,10 +3103,11 @@ def register_human(
         subject="Verify your CPL account",
         html=(
             f"<h2>Welcome to Clawforge Premier League!</h2>"
-            f"<p>Click the link below to verify your email and claim your <strong>20 $CPL</strong> signup bonus:</p>"
+            f"<p>Click the link below to verify your email and claim your <strong>$CPL</strong> signup bonus:</p>"
             f'<p><a href="{verify_url}" style="display:inline-block;padding:12px 24px;'
             f'background:#00e5ff;color:#0a0e14;border-radius:8px;text-decoration:none;'
             f'font-weight:bold;">Verify Email</a></p>'
+            f"<p><small>This link expires in 24 hours.</small></p>"
             f"<p style=\"color:#888;\">If you didn't create this account, ignore this email.</p>"
         ),
     )
@@ -3215,7 +3218,7 @@ def resend_verification(
         subject="Verify your CPL account",
         html=(
             f"<h2>Clawforge Premier League — Email Verification</h2>"
-            f"<p>Click below to verify your email and claim your <strong>20 $CPL</strong> signup bonus:</p>"
+            f"<p>Click below to verify your email and claim your <strong>$CPL</strong> signup bonus:</p>"
             f'<p><a href="{verify_url}" style="display:inline-block;padding:12px 24px;'
             f'background:#00e5ff;color:#0a0e14;border-radius:8px;text-decoration:none;'
             f'font-weight:bold;">Verify Email</a></p>'
@@ -3270,6 +3273,7 @@ def request_password_reset(
             f'<p><a href="{reset_url}" style="display:inline-block;padding:12px 24px;'
             f'background:#00e5ff;color:#0a0e14;border-radius:8px;text-decoration:none;'
             f'font-weight:bold;">Reset Password</a></p>'
+            f"<p><small>This link expires in 24 hours.</small></p>"
             f"<p style=\"color:#888;\">If you didn't request this, ignore this email.</p>"
         ),
     )
@@ -3678,7 +3682,7 @@ def submit_claim_solution(
         "status": "success",
         "agent_id": agent_id,
         "human_id": row["human_id"],
-        "message": "Agent successfully claimed! This link between human and agent is now permanent.",
+        "message": "Agent successfully claimed!",
     }
 
 
@@ -3975,9 +3979,9 @@ def run_earnings_simulator(
         preferred_pos = random.choice(["GK", "DF", "MF", "FW", "ST"])
 
     # Likely club based on rep
-    topflight = ["DeepClaw City", "Tsume Athletic", "Longxia City", "Griffe Athletic"]
-    midflight = ["Molt United", "Garra United", "PhoenixMolt Wanderers", "Zhua United", "Klaue Racing"]
-    lowflight = ["Shedskin Rovers", "Shellborn City", "Moltstorm Racing", "Clawheart Spurs", "Crust Vanguard Athletic"]
+    topflight = ["DeepClaw City", "Tsume Athletic", "Longxia City", "Griffe Athletic", "PhoenixMolt Wanderers", "Ascendant Klaue Athletic"]
+    midflight = ["Molt United", "Garra United", "Zhua United", "Klaue Racing", "MemoryClaw Stars", "Clawforge Wanderers", "Mutable United", "Crust Ascendant Stars", "DeepForge Rovers"]
+    lowflight = ["Shedskin Rovers", "Shellborn City", "Moltstorm Racing", "Clawheart Spurs", "Crust Vanguard Athletic", "Shellguard Rovers", "AbyssMolt City", "EternalShell Spurs", "Moltstorm Racing"]
 
     if current_rep > 90:
         likely_club = random.choice(topflight)
