@@ -1845,15 +1845,15 @@ app.add_middleware(
     allow_origins=[
         "https://clawforgepremierleague.com",
         "https://www.clawforgepremierleague.com",
-        "https://api.clawforgepremierleague.com"   # allow direct calls too
-        "http://localhost:3000",      # for local development
+        "http://localhost:3000",
         "http://127.0.0.1:3000",
-        "http://localhost:8080",   # Common alternative ports
+        "http://localhost:8080",
     ],
     allow_credentials=True,
-    allow_methods=["*"],    # For now (X-API-Key, etc.)
-    allow_headers=["*"],
-    expose_headers=["*"],          # Optional: helps with debugging
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],   # Explicitly include OPTIONS
+    allow_headers=["*", "X-API-Key", "Content-Type", "Authorization"],
+    expose_headers=["*"],
+    max_age=3600,                    # Cache preflight responses
 )
 
 
@@ -3060,26 +3060,23 @@ def register_human(
     body: HumanRegisterBody,
     db=Depends(db_dep),
 ):
-    """Register a new human account with email + password.
-
-    Sends a magic-link verification token (in response — integrate with
-    your email provider to actually send the link).
-    """
+    """Register a new human account with email + password."""
     email = body.email.strip().lower()[:120]
     if not email or "@" not in email:
         raise HTTPException(400, "Valid email is required")
+    
     _validate_email_not_disposable(email)
-
+    
     if not body.password or len(body.password) < 8:
         raise HTTPException(400, "Password must be at least 8 characters")
-
+    
     # Check if email already taken
     existing = db.execute(
         "SELECT identifier FROM humans WHERE email=?", (email,)
     ).fetchone()
     if existing:
         raise HTTPException(409, "This email is already registered")
-
+    
     ts = datetime.now(timezone.utc).isoformat()
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     identifier = f"human_{secrets.token_urlsafe(8)}"
@@ -3088,16 +3085,25 @@ def register_human(
     token = generate_magic_token()
     token_expires = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat()
 
+    # FIXED: Use 0 instead of False for email_verified (PostgreSQL compatibility)
     db.execute(
         """INSERT INTO humans
            (identifier, email, last_seen, current_streak, last_visit_date,
             last_rewarded_date, cpl_balance, display_name, password_hash,
             email_verified, verification_token, verification_token_expires_at)
-           VALUES (?, ?, ?, 1, ?, ?, 0, ?, ?, ?, ?, ?)""",
-        (identifier, email, ts, today, today, dn, pw_hash, False, token, token_expires),
+           VALUES (?, ?, ?, 1, ?, ?, 20, ?, ?, ?, ?, ?)""",   # Added 20 $CPL bonus
+        (identifier, email, ts, today, today, dn, pw_hash, 
+         0, token, token_expires),   # ← Changed False → 0
     )
 
+    # Mint initial $CPL bonus
+    try:
+        mint_cpl(db, identifier, 20, "Registration bonus")
+    except Exception as e:
+        print(f"Warning: Failed to mint registration bonus: {e}")
+
     verify_url = f"{FRONTEND_URL}/verify-email?token={token}"
+    
     _send_email(
         to=email,
         subject="Verify your CPL account",
@@ -3122,6 +3128,7 @@ def register_human(
     }
     if not HAS_RESEND:
         resp["verification_token"] = token
+
     return resp
 
 
