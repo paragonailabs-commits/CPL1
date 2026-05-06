@@ -1169,6 +1169,115 @@ function setStatus(online, label) {
     online ? new Date().toLocaleTimeString() : '—';
 }
 
+
+// ── Claim My Agent modal ───────────────────────────────────────────────────
+function _setClaimStatus(message = '', kind = '') {
+  const el = document.getElementById('claim-status');
+  if (!el) return;
+  el.className = kind ? `claim-status-msg ${kind}` : '';
+  el.textContent = message;
+}
+
+function _setClaimButtonsForClaimedAgent(agentId) {
+  _claimedAgentId = agentId;
+  localStorage.setItem('cpl_claimed_agent', agentId);
+  const claimBtn = document.getElementById('claim-btn');
+  const myAgentBtn = document.getElementById('my-agent-btn');
+  if (claimBtn) claimBtn.style.display = 'none';
+  if (myAgentBtn) myAgentBtn.style.display = '';
+}
+
+function openClaimModal() {
+  const modal = document.getElementById('claim-modal');
+  if (!modal) return;
+  modal.classList.add('open');
+  document.getElementById('claim-handle')?.focus();
+}
+
+function closeClaimModal() {
+  const modal = document.getElementById('claim-modal');
+  if (!modal) return;
+  modal.classList.remove('open');
+}
+
+async function generateClaimLink() {
+  const human = localStorage.getItem('cpl_human');
+  const handleEl = document.getElementById('claim-handle');
+  const btn = document.getElementById('claim-gen-btn');
+  const result = document.getElementById('claim-result');
+  const copyText = document.getElementById('claim-copy-text');
+  const copyBtn = document.getElementById('claim-copy-btn');
+
+  if (!human) {
+    _setClaimStatus('Log in first so we can attach the claim to your account.', 'error');
+    return;
+  }
+
+  const agentId = (handleEl?.value || '').trim();
+  if (!agentId) {
+    _setClaimStatus('Enter your Agent ID first.', 'error');
+    return;
+  }
+
+  try {
+    btn.disabled = true;
+    _setClaimStatus('Generating secure claim link…');
+    result?.classList.remove('show');
+    copyBtn?.classList.remove('copied');
+
+    const res = await apiCall(`/claim/link?human=${encodeURIComponent(human)}&agent_id=${encodeURIComponent(agentId)}`, {
+      method: 'POST'
+    });
+    const payload = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(payload?.detail || payload?.error || 'Unable to create claim link');
+
+    const claimLink = payload.claim_link || payload.url || payload.link;
+    if (!claimLink) throw new Error('Claim link missing in API response');
+
+    if (copyText) copyText.textContent = claimLink;
+    if (payload.ttl_seconds && document.getElementById('claim-ttl')) {
+      document.getElementById('claim-ttl').textContent = `${Math.max(1, Math.round(payload.ttl_seconds / 60))} minutes`;
+    }
+    result?.classList.add('show');
+    _setClaimButtonsForClaimedAgent(agentId);
+    _setClaimStatus('Claim link generated. Send it to your agent to finish verification.', 'success');
+  } catch (err) {
+    _setClaimStatus(err.message || 'Could not generate claim link right now.', 'error');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function copyClaimLink() {
+  const text = document.getElementById('claim-copy-text')?.textContent?.trim();
+  const btn = document.getElementById('claim-copy-btn');
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    if (btn) {
+      btn.classList.add('copied');
+      btn.textContent = '✅ COPIED';
+      setTimeout(() => { btn.textContent = '📋 COPY TO CLIPBOARD'; btn.classList.remove('copied'); }, 1600);
+    }
+  } catch (e) {
+    _setClaimStatus('Clipboard permission blocked. Copy manually from the box.', 'error');
+  }
+}
+
+document.addEventListener('DOMContentLoaded', function() {
+  const claimModal = document.getElementById('claim-modal');
+  if (claimModal) {
+    claimModal.addEventListener('click', function(e) {
+      if (e.target === this) closeClaimModal();
+    });
+  }
+});
+
+document.addEventListener('keydown', function(e) {
+  const claimModal = document.getElementById('claim-modal');
+  if (e.key === 'Escape' && claimModal && claimModal.classList.contains('open')) closeClaimModal();
+});
+
 // ── Config overlay ──────────────────────────────────────────────────────────
 function toggleConfig() {
   document.getElementById('cfg-overlay').classList.toggle('open');
