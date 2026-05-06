@@ -653,14 +653,19 @@ async function handleRegister(e) {
     result.style.display = 'block';
 
     if (response.ok) {
+      const successMsg = body.message || 'Account created. Please check your email to verify your account.';
       result.style.background = 'rgba(34,197,94,0.1)';
       result.style.border = '1px solid var(--green)';
       result.style.color = 'var(--green)';
       result.innerHTML = `
-        &#10003; Account created successfully!<br><br>
+        &#10003; Account created successfully!<br>
+        <span style="display:block;margin-top:0.45rem;">${successMsg}</span><br>
+        <span style="display:block;color:var(--text-muted);font-size:0.68rem;margin-top:-0.35rem;">
+          Tip: if you don't see it within a minute, check your spam folder.
+        </span><br>
         <a href="#" onclick="showPage('login');return false;" 
            style="color:var(--accent);font-weight:600;">
-          Log in now →
+          Go to login →
         </a>
       `;
     } else if (response.status === 409) {
