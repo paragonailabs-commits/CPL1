@@ -3148,7 +3148,7 @@ def verify_email(
         raise HTTPException(400, "Verification token is required")
 
     row = db.execute(
-        "SELECT identifier, email_verified, verification_token_expires_at "
+        "SELECT identifier, display_name, email_verified, verification_token_expires_at "
         "FROM humans WHERE verification_token=?",
         (token,),
     ).fetchone()
@@ -3184,6 +3184,19 @@ def verify_email(
         (identifier,),
     )
     mint_cpl(db, 20, "email_verification_bonus", to_entity_id=identifier, entity_type="human")
+
+    # Keep API compatibility (JSON) for programmatic clients while redirecting
+    # browser-based magic-link opens directly into dashboard UX.
+    accept = (request.headers.get("accept") or "").lower()
+    wants_html = "text/html" in accept
+    if wants_html:
+        from urllib.parse import quote
+        display_name = (row["display_name"] or "").strip()
+        extra = f"&display_name={quote(display_name)}" if display_name else ""
+        return RedirectResponse(
+            url=f"/dashboard?verified=true&signup_bonus=20&cpl_human={identifier}{extra}",
+            status_code=303,
+        )
 
     return {
         "status": "verified",
