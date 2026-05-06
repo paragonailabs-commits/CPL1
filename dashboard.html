@@ -1209,7 +1209,7 @@ async function generateClaimLink() {
   const copyBtn = document.getElementById('claim-copy-btn');
 
   if (!human) {
-    _setClaimStatus('Log in to link your agent.', 'error');
+    _setClaimStatus('Log in first so we can attach the claim to your account.', 'error');
     return;
   }
 
@@ -2135,16 +2135,6 @@ function showStreakToast(streak, reward) {
   setTimeout(() => toast.remove(), 5500);
 }
 
-
-function showBonusToast(message) {
-  const existing = document.querySelector('.streak-toast');
-  if (existing) existing.remove();
-  const toast = document.createElement('div');
-  toast.className = 'streak-toast';
-  toast.innerHTML = `✅ ${message}`;
-  document.body.appendChild(toast);
-  setTimeout(() => toast.remove(), 5500);
-}
 // ── Auto-landscape on fullscreen ────────────────────────────────────────────
 (function() {
   const pitchArea = document.querySelector('.pitch-area');
@@ -2282,22 +2272,13 @@ function openMyAgent() {
 const _urlParams = new URLSearchParams(window.location.search);
 if (_urlParams.get('cpl_human')) {
   localStorage.setItem('cpl_human', _urlParams.get('cpl_human'));
-}
-if (_urlParams.get('display_name')) {
-  localStorage.setItem('cpl_display_name', _urlParams.get('display_name'));
-}
-if (_urlParams.get('verified') === 'true') {
-  const bonus = Number(_urlParams.get('signup_bonus') || 20);
-  showBonusToast(`Account verified! +${bonus} $CPL signup bonus credited.`);
-  showCoinAnimation(bonus);
-}
-if (_urlParams.get('cpl_human') || _urlParams.get('display_name') || _urlParams.get('verified')) {
+  // Clean URL
   window.history.replaceState({}, '', '/dashboard');
 }
 // Auto-populate chat name from localStorage (#5)
-const _storedDisplayName = localStorage.getItem('cpl_display_name');
-if (_storedDisplayName) {
-  document.getElementById('chat-name').value = _storedDisplayName;
+const _storedHuman = localStorage.getItem('cpl_human');
+if (_storedHuman) {
+  document.getElementById('chat-name').value = _storedHuman;
 }
 // Show My Agent button if user has already claimed (#16)
 if (_claimedAgentId) {
