@@ -3185,12 +3185,10 @@ def verify_email(
     )
     mint_cpl(db, 20, "email_verification_bonus", to_entity_id=identifier, entity_type="human")
 
-    return {
-        "status": "verified",
-        "identifier": identifier,
-        "cpl_balance_bonus": 20,
-        "message": "Email verified successfully! 20 $CPL bonus credited.",
-    }
+    return RedirectResponse(
+        url=f"/dashboard?verified=true&signup_bonus=20&cpl_human={identifier}",
+        status_code=303,
+    )
 
 
 @app.post("/verify-email/resend")
