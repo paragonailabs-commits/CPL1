@@ -94,15 +94,28 @@ if USE_PG:
 
 def _pg_sql(sql: str) -> str:
     """Translate SQLite-flavoured SQL to PostgreSQL on the fly."""
-    s = sql
-    # Escape existing '%' so psycopg2 doesn't treat LIKE wildcards as format codes
+    if not sql:
+        return sql
+        
+    s = sql.strip()
+    
+    # Escape existing '%' first (very important for psycopg2)
     s = s.replace("%", "%%")
-    # Now convert SQLite '?' placeholders to psycopg2 '%s'
+    
+    # Convert SQLite placeholders ? → %s
     s = s.replace("?", "%s")
+    
+    # Table/column adjustments
     s = s.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY")
-    if "INSERT OR IGNORE" in s:
+    s = s.replace("AUTOINCREMENT", "SERIAL")
+    
+    # Handle INSERT OR IGNORE → PostgreSQL compatible
+    if "INSERT OR IGNORE" in s.upper():
         s = s.replace("INSERT OR IGNORE", "INSERT")
-        s = s.rstrip().rstrip(";") + " ON CONFLICT DO NOTHING"
+        # Remove trailing semicolon if present before adding ON CONFLICT
+        s = s.rstrip().rstrip(";")
+        s += " ON CONFLICT DO NOTHING"
+    
     return s
 
 
