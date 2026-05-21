@@ -94,15 +94,28 @@ if USE_PG:
 
 def _pg_sql(sql: str) -> str:
     """Translate SQLite-flavoured SQL to PostgreSQL on the fly."""
-    s = sql
-    # Escape existing '%' so psycopg2 doesn't treat LIKE wildcards as format codes
+    if not sql:
+        return sql
+        
+    s = sql.strip()
+    
+    # Escape existing '%' first (very important for psycopg2)
     s = s.replace("%", "%%")
-    # Now convert SQLite '?' placeholders to psycopg2 '%s'
+    
+    # Convert SQLite placeholders ? → %s
     s = s.replace("?", "%s")
+    
+    # Table/column adjustments
     s = s.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY")
-    if "INSERT OR IGNORE" in s:
+    s = s.replace("AUTOINCREMENT", "SERIAL")
+    
+    # Handle INSERT OR IGNORE → PostgreSQL compatible
+    if "INSERT OR IGNORE" in s.upper():
         s = s.replace("INSERT OR IGNORE", "INSERT")
-        s = s.rstrip().rstrip(";") + " ON CONFLICT DO NOTHING"
+        # Remove trailing semicolon if present before adding ON CONFLICT
+        s = s.rstrip().rstrip(";")
+        s += " ON CONFLICT DO NOTHING"
+    
     return s
 
 
@@ -2709,26 +2722,43 @@ def new_season(db=Depends(db_dep), _admin=Depends(verify_admin)):
     Create a new season and generate the full 552-fixture round-robin schedule
     for all 24 clubs. Returns immediately if a season is already active.
     """
+    # Check for active season
     active = db.execute("SELECT id FROM seasons WHERE status='active'").fetchone()
     if active:
         raise HTTPException(409, f"Season {active['id']} is already active")
 
-    last_num  = db.execute("SELECT MAX(number) AS n FROM seasons").fetchone()
-    next_num  = (last_num["n"] or 0) + 1 if last_num else 1
+    # Get next season number
+    last_num = db.execute("SELECT MAX(number) AS n FROM seasons").fetchone()
+    next_num = (last_num["n"] or 0) + 1 if last_num else 1
+
+    ts = datetime.now(timezone.utc).isoformat()
+
+    # Create new season
     season_id = _insert_returning_id(
         db,
         "INSERT INTO seasons (number, status, started_at) VALUES (?, 'active', ?)",
-        (next_num, datetime.now(timezone.utc).isoformat()),
+        (next_num, ts)
     )
+
+    # Generate fixtures
     club_names = [c[0] for c in clubs_data]
     count = _generate_fixtures(db, season_id, club_names)
-    # Pre-seed standings rows so GET /standings never needs to write
+
+    # Pre-seed club standings
     for club_name in club_names:
         db.execute(
-            "INSERT OR IGNORE INTO club_standings (club, season_id) VALUES (?, ?)",
-            (club_name, season_id),
+            "INSERT INTO club_standings (club, season_id) VALUES (?, ?) ON CONFLICT DO NOTHING",
+            (club_name, season_id)
         )
-    return {"season_id": season_id, "fixture_count": count, "status": "active"}
+
+    return {
+        "success": True,
+        "season_id": season_id,
+        "number": next_num,
+        "fixture_count": count,
+        "status": "active",
+        "message": f"Season {next_num} created with {count} fixtures."
+    }
 
 
 @app.get("/season/active")
