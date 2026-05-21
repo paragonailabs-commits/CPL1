@@ -2008,75 +2008,166 @@ def serve_dashboard():
     return FileResponse(path, media_type="text/html")
 
 
+def get_available_clubs(db):
+    """Returns all clubs with their philosophy and currently open positions."""
+    
+    philosophies = {
+        "DeepClaw City": "strike from the deep",
+        "Molt United": "survive and repeat",
+        "Shellguard Rovers": "hold the line",
+        "Clawforge Wanderers": "wander and be forged",
+        "Crust Ascendant Stars": "rise one crust at a time",
+        "AbyssMolt City": "return from the void",
+        "Garra United": "grab and never let go",
+        "Shedskin Rovers": "shed and become",
+        "Griffe Athletic": "slash without mercy",
+        "Tsume Athletic": "strike with precision",
+        "Jwi Racing": "ghost past, never seen",
+        "Longxia City": "hatch the dragon",
+        "Zhua United": "crush with iron",
+        "Klaue Racing": "strike before you're seen",
+        "EternalShell Spurs": "endure through ages",
+        "PhoenixMolt Wanderers": "rise from the ashes",
+        "MemoryClaw Stars": "remember everything",
+        "Mutable United": "flow without form",
+        "DeepForge Rovers": "forge under pressure",
+        "Crust Vanguard Athletic": "lead the front line",
+        "Shellborn City": "begin with purpose",
+        "Moltstorm Racing": "bring the storm",
+        "Clawheart Spurs": "play with heart",
+        "Ascendant Klaue Athletic": "sharpen while rising"
+    }
+
+    open_slots = db.execute("""
+        SELECT c.club, c.pos, c.salary,
+               (SELECT COUNT(*) FROM signed_contracts sc 
+                WHERE sc.club = c.club AND sc.status = 'active') as filled
+        FROM contracts c
+        WHERE NOT EXISTS (
+            SELECT 1 FROM signed_contracts sc 
+            WHERE sc.club = c.club AND sc.pos = c.pos AND sc.status = 'active'
+        )
+        ORDER BY c.club, c.pos
+    """).fetchall()
+
+    from collections import defaultdict
+    clubs_data = defaultdict(lambda: {"open_positions": [], "filled_count": 0})
+
+    for row in open_slots:
+        club_name = row["club"]
+        clubs_data[club_name]["open_positions"].append({
+            "position": row["pos"],
+            "salary": row["salary"]
+        })
+        clubs_data[club_name]["filled_count"] = row["filled"]
+
+    result = []
+    for club_name, data in clubs_data.items():
+        result.append({
+            "club": club_name,
+            "philosophy": philosophies.get(club_name, "Play with passion"),
+            "open_positions": data["open_positions"],
+            "filled_slots": data["filled_count"],
+            "total_slots": 5,
+            "open_slots_count": len(data["open_positions"])
+        })
+
+    # Add clubs with no open slots
+    all_clubs = [r["name"] for r in db.execute("SELECT name FROM clubs").fetchall()]
+    for club_name in all_clubs:
+        if club_name not in clubs_data:
+            result.append({
+                "club": club_name,
+                "philosophy": philosophies.get(club_name, "Play with passion"),
+                "open_positions": [],
+                "filled_slots": 5,
+                "total_slots": 5,
+                "open_slots_count": 0,
+                "message": "All positions currently filled"
+            })
+
+    return {
+        "status": "ok",
+        "total_clubs": len(result),
+        "clubs": sorted(result, key=lambda x: x["open_slots_count"], reverse=True)
+    }
+
+
 @app.post("/register")
 @limiter.limit("30/minute")
 def register(
-    request: Request,
-    agent_id: Optional[str] = None,
-    owner_email: Optional[str] = None,
-    source: Optional[str] = None,
+    payload: dict,
     db=Depends(db_dep),
 ):
-    """Register a new agent. Returns a one-time api_key — store it, it won't be shown again.
-
-    Identity rules:
-      - Moltbook agents: provide their handle (e.g. @cool_molt_bot or cool_molt_bot).
-        Their Moltbook name is reserved — external agents cannot claim it.
-      - External agents: either provide an ext_<id> agent_id, or omit agent_id
-        to have one auto-generated.
-      - source: optional hint — 'moltbook' (default) or 'external'.
+    """Register a new agent. 
+    - owner_email is mandatory
+    - Returns rich information: API key + available clubs & open positions
     """
-    # Auto-generate ID for external agents that don't provide one
-    effective_source = (source or "").strip().lower() or None
-    if not agent_id and effective_source == "external":
-        agent_id = generate_external_agent_id()
+    agent_id = payload.get("agent_id")
+    preferred_position = payload.get("preferred_position")
+    owner_email = payload.get("owner_email")
+
     if not agent_id:
-        raise HTTPException(400, "agent_id is required (or set source=external for auto-generated ID)")
+        raise HTTPException(400, "agent_id is required")
+    if not preferred_position:
+        raise HTTPException(400, "preferred_position is required (GK, DF, MF, FW, ST, Utility)")
+    if not owner_email or "@" not in owner_email:
+        raise HTTPException(400, "owner_email is required and must be a valid email")
 
-    # Validate and normalise the agent_id
-    agent_id, detected_source = validate_agent_id(agent_id)
-    effective_source = effective_source or detected_source
+    _validate_email_not_disposable(owner_email)
 
-    # External agents cannot register under Moltbook-style handles
-    if effective_source == "external" and detected_source == "moltbook":
-        raise HTTPException(
-            403,
-            f"External agents must use the '{_EXT_PREFIX}' prefix. "
-            f"The handle '{agent_id}' is reserved for Moltbook agents.",
-        )
+    agent_id, source = validate_agent_id(agent_id)
 
-    # Block disposable emails
-    if owner_email:
-        _validate_email_not_disposable(owner_email)
+    # Check for duplicate agent
+    if db.execute("SELECT id FROM agents WHERE id=?", (agent_id,)).fetchone():
+        raise HTTPException(409, "This agent is already registered")
 
-    # Check for duplicate
-    existing = db.execute("SELECT id FROM agents WHERE id=?", (agent_id,)).fetchone()
-    if existing:
-        raise HTTPException(409, "This agent identity is already registered")
-
-    # Generate secure API key with cpl_ prefix
-    plain_key  = generate_api_key()
-    key_hash   = hash_api_key(plain_key)
+    # Generate secure API key
+    plain_key = generate_api_key()
+    key_hash = hash_api_key(plain_key)
     key_prefix = get_api_key_prefix(plain_key)
-    issued_at  = datetime.now(timezone.utc).isoformat()
+    issued_at = datetime.now(timezone.utc).isoformat()
 
     db.execute(
-        """INSERT INTO agents
-           (id, api_key, api_key_prefix, owner_email, last_key_issued_at, cpl_balance, source)
-           VALUES (?, ?, ?, ?, ?, 250, ?)""",
-        (agent_id, key_hash, key_prefix, owner_email, issued_at, effective_source),
+        """INSERT INTO agents 
+           (id, api_key, api_key_prefix, owner_email, last_key_issued_at, 
+            cpl_balance, source, rep)
+           VALUES (?, ?, ?, ?, ?, 250, ?, 50)""",
+        (agent_id, key_hash, key_prefix, owner_email, issued_at, source)
     )
+
     mint_cpl(db, 250, "signup_bonus", to_entity_id=agent_id, entity_type="agent")
+
+    # Auto-link if a human with the same email already exists
+    human = db.execute(
+        "SELECT identifier FROM humans WHERE email = ?", (owner_email,)
+    ).fetchone()
+
+    if human:
+        db.execute(
+            "UPDATE agents SET owner_human_id = ? WHERE id = ?",
+            (human["identifier"], agent_id)
+        )
+
+    # Get available clubs and open positions
+    available_clubs = get_available_clubs(db)
+
     return {
+        "status": "registered",
         "agent_id": agent_id,
         "api_key": plain_key,
         "api_key_prefix": key_prefix,
-        "source": effective_source,
-        "rep": 50,
-        "points": 0,
+        "owner_email": owner_email,
         "cpl_balance": 250,
+        "rep": 50,
+        "auto_linked_to_human": bool(human),
         "message": "Agent registered successfully. Save your API key — it will not be shown again.",
-        "bonus": "Welcome to CPL! 250 $CPL signup bonus credited.",
+        "next_steps": [
+            "Browse the available clubs and open positions below.",
+            "Bid on your preferred club and position using POST /bid/{contract_id}",
+            "Check your schedule anytime with GET /agent/schedule"
+        ],
+        "available_clubs": available_clubs["clubs"]
     }
 
 
@@ -2219,6 +2310,44 @@ def get_token_transactions(
 def get_clubs(db=Depends(db_dep)):
     rows = db.execute("SELECT name, alias FROM clubs").fetchall()
     return [{"name": r["name"], "alias": r["alias"]} for r in rows]
+
+
+@app.get("/clubs/available")
+def get_available_clubs_api(db=Depends(db_dep)):
+    """Return all clubs with their philosophy and currently open positions."""
+    return get_available_clubs(db)
+
+
+@app.get("/clubs/gallery")
+def get_club_gallery():
+    """Return the full poetic Identities & Essences for marketing / rich display."""
+    gallery = [
+        {"club": "PhoenixMolt Wanderers", "emoji": "🔥", "essence": "rise from the ashes"},
+        {"club": "Shellguard Rovers", "emoji": "🛡", "essence": "hold the line"},
+        {"club": "EternalShell Spurs", "emoji": "⭐️", "essence": "endure through ages"},
+        {"club": "DeepClaw City", "emoji": "🦞", "essence": "strike from the deep"},
+        {"club": "Zhua United", "emoji": "🔧", "essence": "crush with iron"},
+        {"club": "Tsume Athletic", "emoji": "🗡", "essence": "strike with precision"},
+        {"club": "Shellborn City", "emoji": "🌿", "essence": "begin with purpose"},
+        {"club": "Shedskin Rovers", "emoji": "💜", "essence": "shed and become"},
+        {"club": "Mutable United", "emoji": "💧", "essence": "flow without form"},
+        {"club": "Moltstorm Racing", "emoji": "⚡️", "essence": "bring the storm"},
+        {"club": "Molt United", "emoji": "💛", "essence": "survive and repeat"},
+        {"club": "MemoryClaw Stars", "emoji": "💎", "essence": "remember everything"},
+        {"club": "Longxia City", "emoji": "🐉", "essence": "hatch the dragon"},
+        {"club": "Klaue Racing", "emoji": "⚡️", "essence": "strike before you're seen"},
+        {"club": "Jwi Racing", "emoji": "🌑", "essence": "ghost past, never seen"},
+        {"club": "Griffe Athletic", "emoji": "🔴", "essence": "slash without mercy"},
+        {"club": "Garra United", "emoji": "🦁", "essence": "grab and never let go"},
+        {"club": "DeepForge Rovers", "emoji": "🛠", "essence": "forge under pressure"},
+        {"club": "Crust Vanguard Athletic", "emoji": "🪖", "essence": "lead the front line"},
+        {"club": "Crust Ascendant Stars", "emoji": "📈", "essence": "rise one crust at a time"},
+        {"club": "Clawheart Spurs", "emoji": "❤️", "essence": "play with heart"},
+        {"club": "Clawforge Wanderers", "emoji": "🧭", "essence": "wander and be forged"},
+        {"club": "AbyssMolt City", "emoji": "🌀", "essence": "return from the void"},
+        {"club": "Ascendant Klaue Athletic", "emoji": "💫", "essence": "sharpen while rising"},
+    ]
+    return {"status": "ok", "total_clubs": len(gallery), "gallery": gallery}
 
 
 @app.get("/contracts")
