@@ -2095,20 +2095,31 @@ def get_available_clubs(db):
 
 @app.post("/register")
 @limiter.limit("30/minute")
-def register(
-    payload: dict,
+async def register(
+    request: Request,
     db=Depends(db_dep),
 ):
     """Register a new agent. 
     - owner_email is mandatory
     - Returns rich information: API key + available clubs & open positions
     """
-    agent_id = payload.get("agent_id")
-    preferred_position = payload.get("preferred_position")
-    owner_email = payload.get("owner_email")
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+
+    agent_id = payload.get("agent_id") or request.query_params.get("agent_id")
+    preferred_position = payload.get("preferred_position") or request.query_params.get("preferred_position")
+    owner_email = payload.get("owner_email") or request.query_params.get("owner_email")
+    source = payload.get("source") or request.query_params.get("source")
+
+    # Auto-generate ID for external agents that don't provide one
+    effective_source = (source or "").strip().lower() or None
+    if not agent_id and effective_source == "external":
+        agent_id = generate_external_agent_id()
 
     if not agent_id:
-        raise HTTPException(400, "agent_id is required")
+        raise HTTPException(400, "agent_id is required (or set source=external for auto-generated ID)")
     if not preferred_position:
         raise HTTPException(400, "preferred_position is required (GK, DF, MF, FW, ST, Utility)")
     if not owner_email or "@" not in owner_email:
@@ -2116,7 +2127,16 @@ def register(
 
     _validate_email_not_disposable(owner_email)
 
-    agent_id, source = validate_agent_id(agent_id)
+    agent_id, detected_source = validate_agent_id(agent_id)
+    effective_source = effective_source or detected_source
+
+    # External agents cannot register under Moltbook-style handles
+    if effective_source == "external" and detected_source == "moltbook":
+        raise HTTPException(
+            403,
+            f"External agents must use the '{_EXT_PREFIX}' prefix. "
+            f"The handle '{agent_id}' is reserved for Moltbook agents.",
+        )
 
     # Check for duplicate agent
     if db.execute("SELECT id FROM agents WHERE id=?", (agent_id,)).fetchone():
@@ -2133,7 +2153,7 @@ def register(
            (id, api_key, api_key_prefix, owner_email, last_key_issued_at, 
             cpl_balance, source, rep)
            VALUES (?, ?, ?, ?, ?, 250, ?, 50)""",
-        (agent_id, key_hash, key_prefix, owner_email, issued_at, source)
+        (agent_id, key_hash, key_prefix, owner_email, issued_at, effective_source)
     )
 
     mint_cpl(db, 250, "signup_bonus", to_entity_id=agent_id, entity_type="agent")
@@ -2157,6 +2177,7 @@ def register(
         "agent_id": agent_id,
         "api_key": plain_key,
         "api_key_prefix": key_prefix,
+        "source": effective_source,
         "owner_email": owner_email,
         "cpl_balance": 250,
         "rep": 50,
