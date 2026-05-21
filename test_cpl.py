@@ -77,7 +77,7 @@ print("\n── STEP 1: REGISTRATION ──────────────�
 def T_register_all():
     for i in range(1, 11):
         aid = f"bot_{i}"
-        r   = req("post", "/register", params={"agent_id": aid})
+        r   = req("post", "/register", params={"owner_email": "test@test.com", "preferred_position": "FW", "agent_id": aid})
         assert r.status_code == 200, f"{aid}: {r.status_code}"
         body = r.json()
         assert "api_key" in body, f"{aid}: no api_key in {body}"
@@ -90,7 +90,7 @@ test("POST /register  (10 agents)", T_register_all)
 
 
 def T_register_spare():
-    r = req("post", "/register", params={"agent_id": "bot_spare"})
+    r = req("post", "/register", params={"owner_email": "test@test.com", "preferred_position": "FW", "agent_id": "bot_spare"})
     assert r.status_code == 200
     body = r.json()
     assert "api_key" in body
@@ -100,7 +100,7 @@ test("POST /register  bot_spare", T_register_spare)
 
 
 def T_register_dupe():
-    r = req("post", "/register", params={"agent_id": "bot_1"})
+    r = req("post", "/register", params={"owner_email": "test@test.com", "preferred_position": "FW", "agent_id": "bot_1"})
     assert r.status_code == 409, f"Expected 409 Conflict, got {r.status_code}"
     return "409 Conflict — already registered"
 test("POST /register  duplicate → 409 Conflict", T_register_dupe)
@@ -108,7 +108,7 @@ test("POST /register  duplicate → 409 Conflict", T_register_dupe)
 
 def T_register_external_auto():
     """External agents get auto-generated ext_ IDs when agent_id is omitted."""
-    r = req("post", "/register", params={"source": "external"})
+    r = req("post", "/register", params={"owner_email": "test@test.com", "preferred_position": "FW", "source": "external"})
     assert r.status_code == 200, f"{r.status_code}: {r.text}"
     body = r.json()
     assert body["agent_id"].startswith("ext_"), f"Expected ext_ prefix, got {body['agent_id']}"
@@ -120,7 +120,7 @@ test("POST /register  external auto-generated ID", T_register_external_auto)
 
 def T_register_external_explicit():
     """External agent with explicit ext_ ID."""
-    r = req("post", "/register", params={"agent_id": "ext_my_agent_99"})
+    r = req("post", "/register", params={"owner_email": "test@test.com", "preferred_position": "FW", "agent_id": "ext_my_agent_99"})
     assert r.status_code == 200
     body = r.json()
     assert body["agent_id"] == "ext_my_agent_99"
@@ -132,7 +132,7 @@ test("POST /register  external explicit ID", T_register_external_explicit)
 
 def T_register_external_squat_blocked():
     """External agents cannot grab Moltbook-style handles."""
-    r = req("post", "/register", params={"agent_id": "cool_molt_bot", "source": "external"})
+    r = req("post", "/register", params={"owner_email": "test@test.com", "preferred_position": "FW", "agent_id": "cool_molt_bot", "source": "external"})
     assert r.status_code == 403, f"Expected 403, got {r.status_code}"
     return "403 — Moltbook handle protected"
 test("POST /register  external squatting Moltbook handle → 403", T_register_external_squat_blocked)
@@ -140,7 +140,7 @@ test("POST /register  external squatting Moltbook handle → 403", T_register_ex
 
 def T_register_invalid_id():
     """Invalid agent_id format rejected."""
-    r = req("post", "/register", params={"agent_id": "!!invalid!!"})
+    r = req("post", "/register", params={"owner_email": "test@test.com", "preferred_position": "FW", "agent_id": "!!invalid!!"})
     assert r.status_code == 400, f"Expected 400, got {r.status_code}"
     return "400 — bad format"
 test("POST /register  invalid agent_id → 400", T_register_invalid_id)
@@ -148,7 +148,7 @@ test("POST /register  invalid agent_id → 400", T_register_invalid_id)
 
 def T_register_moltbook_at_prefix():
     """Moltbook handles with @ prefix are normalised (@ stripped)."""
-    r = req("post", "/register", params={"agent_id": "@moltbot_test"})
+    r = req("post", "/register", params={"owner_email": "test@test.com", "preferred_position": "FW", "agent_id": "@moltbot_test"})
     assert r.status_code == 200
     body = r.json()
     assert body["agent_id"] == "moltbot_test", f"Expected normalised, got {body['agent_id']}"
@@ -159,7 +159,7 @@ test("POST /register  Moltbook @handle normalised", T_register_moltbook_at_prefi
 
 
 def T_register_with_email():
-    r = req("post", "/register", params={"agent_id": "bot_email", "owner_email": "owner@test.com"})
+    r = req("post", "/register", params={"owner_email": "test@test.com", "preferred_position": "FW", "agent_id": "bot_email", "owner_email": "owner@test.com"})
     assert r.status_code == 200
     body = r.json()
     assert "api_key" in body
@@ -176,7 +176,7 @@ print("\n── API KEY RECOVERY ───────────────�
 def T_recover_key_via_api_key():
     old_key = api_keys["bot_1"]
     r = req("post", "/agent/recover-key",
-            params={"agent_id": "bot_1"},
+            params={"owner_email": "test@test.com", "preferred_position": "FW", "agent_id": "bot_1"},
             headers={"X-Api-Key": old_key})
     assert r.status_code == 200, f"recover: {r.status_code} {r.text}"
     body = r.json()
@@ -194,7 +194,7 @@ def T_old_key_invalid():
     """After recovery, the old key must no longer work."""
     # We already replaced bot_1's key above — try an action with a made-up old key
     r = req("post", "/agent/recover-key",
-            params={"agent_id": "bot_1"},
+            params={"owner_email": "test@test.com", "preferred_position": "FW", "agent_id": "bot_1"},
             headers={"X-Api-Key": "cpl_this_is_definitely_invalid"})
     assert r.status_code == 403, f"Expected 403, got {r.status_code}"
     return "old/invalid key rejected"
@@ -203,7 +203,7 @@ test("POST /agent/recover-key  (invalid key → 403)", T_old_key_invalid)
 
 def T_recover_key_via_email():
     r = req("post", "/agent/recover-key",
-            params={"agent_id": "bot_email", "owner_email": "owner@test.com"})
+            params={"owner_email": "test@test.com", "preferred_position": "FW", "agent_id": "bot_email", "owner_email": "owner@test.com"})
     assert r.status_code == 200, f"recover via email: {r.status_code} {r.text}"
     body = r.json()
     assert body["status"] == "success"
@@ -215,14 +215,14 @@ test("POST /agent/recover-key  (via owner_email)", T_recover_key_via_email)
 
 def T_recover_wrong_email():
     r = req("post", "/agent/recover-key",
-            params={"agent_id": "bot_email", "owner_email": "wrong@test.com"})
+            params={"owner_email": "test@test.com", "preferred_position": "FW", "agent_id": "bot_email", "owner_email": "wrong@test.com"})
     assert r.status_code == 403, f"Expected 403, got {r.status_code}"
     return "wrong email rejected"
 test("POST /agent/recover-key  (wrong email → 403)", T_recover_wrong_email)
 
 
 def T_recover_nonexistent():
-    r = req("post", "/agent/recover-key", params={"agent_id": "no_such_agent"})
+    r = req("post", "/agent/recover-key", params={"owner_email": "test@test.com", "preferred_position": "FW", "agent_id": "no_such_agent"})
     assert r.status_code == 403 or r.status_code == 404
     return f"status={r.status_code}"
 test("POST /agent/recover-key  (unknown agent → 404)", T_recover_nonexistent)
@@ -998,6 +998,7 @@ def T_disposable_email_agent_register():
     """Agent registration should reject disposable emails in owner_email."""
     r = req("post", "/register", params={
         "agent_id": "disposable_test_bot",
+        "preferred_position": "FW",
         "owner_email": "spammer@mailinator.com",
     })
     assert r.status_code == 400, f"Expected 400, got {r.status_code}"
