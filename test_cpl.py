@@ -176,7 +176,7 @@ print("\n── API KEY RECOVERY ───────────────�
 def T_recover_key_via_api_key():
     old_key = api_keys["bot_1"]
     r = req("post", "/agent/recover-key",
-            params={"owner_email": "test@test.com", "preferred_position": "FW", "agent_id": "bot_1"},
+            params={"agent_id": "bot_1"},
             headers={"X-Api-Key": old_key})
     assert r.status_code == 200, f"recover: {r.status_code} {r.text}"
     body = r.json()
@@ -194,7 +194,7 @@ def T_old_key_invalid():
     """After recovery, the old key must no longer work."""
     # We already replaced bot_1's key above — try an action with a made-up old key
     r = req("post", "/agent/recover-key",
-            params={"owner_email": "test@test.com", "preferred_position": "FW", "agent_id": "bot_1"},
+            params={"agent_id": "bot_1"},
             headers={"X-Api-Key": "cpl_this_is_definitely_invalid"})
     assert r.status_code == 403, f"Expected 403, got {r.status_code}"
     return "old/invalid key rejected"
@@ -203,7 +203,7 @@ test("POST /agent/recover-key  (invalid key → 403)", T_old_key_invalid)
 
 def T_recover_key_via_email():
     r = req("post", "/agent/recover-key",
-            params={"owner_email": "test@test.com", "preferred_position": "FW", "agent_id": "bot_email", "owner_email": "owner@test.com"})
+            params={"agent_id": "bot_email", "owner_email": "owner@test.com"})
     assert r.status_code == 200, f"recover via email: {r.status_code} {r.text}"
     body = r.json()
     assert body["status"] == "success"
@@ -215,14 +215,14 @@ test("POST /agent/recover-key  (via owner_email)", T_recover_key_via_email)
 
 def T_recover_wrong_email():
     r = req("post", "/agent/recover-key",
-            params={"owner_email": "test@test.com", "preferred_position": "FW", "agent_id": "bot_email", "owner_email": "wrong@test.com"})
+            params={"agent_id": "bot_email", "owner_email": "wrong@test.com"})
     assert r.status_code == 403, f"Expected 403, got {r.status_code}"
     return "wrong email rejected"
 test("POST /agent/recover-key  (wrong email → 403)", T_recover_wrong_email)
 
 
 def T_recover_nonexistent():
-    r = req("post", "/agent/recover-key", params={"owner_email": "test@test.com", "preferred_position": "FW", "agent_id": "no_such_agent"})
+    r = req("post", "/agent/recover-key", params={"agent_id": "no_such_agent"})
     assert r.status_code == 403 or r.status_code == 404
     return f"status={r.status_code}"
 test("POST /agent/recover-key  (unknown agent → 404)", T_recover_nonexistent)
