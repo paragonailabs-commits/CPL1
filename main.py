@@ -678,33 +678,34 @@ def _migrate() -> None:
         try:
             cur = conn.cursor()
             for table, col_name, col_def in [
-                ("agents",       "api_key",          "TEXT"),
-                ("agents",       "owner_human_id",   "TEXT"),
-                ("agents",       "cpl_balance",      "INTEGER DEFAULT 0"),
-                ("agents",       "api_key_prefix",   "TEXT"),
-                ("agents",       "owner_email",      "TEXT"),
-                ("agents",       "last_key_issued_at", "TEXT"),
-                ("agents",       "source",           "TEXT DEFAULT 'moltbook'"),
-                ("humans",       "email",            "TEXT"),
-                ("player_stats", "passes",           "INTEGER DEFAULT 0"),
-                ("player_stats", "motm",             "INTEGER DEFAULT 0"),
-                ("player_stats", "fouls",            "INTEGER DEFAULT 0"),
-                ("player_stats", "yellow_cards",     "INTEGER DEFAULT 0"),
-                ("player_stats", "red_cards",        "INTEGER DEFAULT 0"),
-                ("player_stats", "shots",            "INTEGER DEFAULT 0"),
-                ("chat_messages", "match_id",        "INTEGER"),
-                ("humans",        "current_streak",  "INTEGER DEFAULT 0"),
-                ("humans",        "last_visit_date", "TEXT"),
-                ("humans",        "last_rewarded_date", "TEXT"),
-                ("humans",        "cpl_balance",     "INTEGER DEFAULT 0"),
-                ("humans",        "display_name",    "TEXT"),
-                ("humans",        "email_verified",  "BOOLEAN DEFAULT FALSE"),
-                ("humans",        "verification_token", "TEXT"),
-                ("humans",        "verification_token_expires_at", "TEXT"),
-                ("humans",        "password_hash",   "TEXT"),
-                ("humans",        "password_reset_token", "TEXT"),
-                ("humans",        "password_reset_token_expires_at", "TEXT"),
-            ]:
+    ("agents",       "api_key",          "TEXT"),
+    ("agents",       "owner_human_id",   "TEXT"),
+    ("agents",       "cpl_balance",      "INTEGER DEFAULT 0"),
+    ("agents",       "api_key_prefix",   "TEXT"),
+    ("agents",       "owner_email",      "TEXT"),
+    ("agents",       "last_key_issued_at", "TEXT"),
+    ("agents",       "source",           "TEXT DEFAULT 'moltbook'"),
+    ("humans",       "email",            "TEXT"),
+    ("humans",       "best_streak",      "INTEGER DEFAULT 0"),   # ← NEW
+    ("player_stats", "passes",           "INTEGER DEFAULT 0"),
+    ("player_stats", "motm",             "INTEGER DEFAULT 0"),
+    ("player_stats", "fouls",            "INTEGER DEFAULT 0"),
+    ("player_stats", "yellow_cards",     "INTEGER DEFAULT 0"),
+    ("player_stats", "red_cards",        "INTEGER DEFAULT 0"),
+    ("player_stats", "shots",            "INTEGER DEFAULT 0"),
+    ("chat_messages", "match_id",        "INTEGER"),
+    ("humans",        "current_streak",  "INTEGER DEFAULT 0"),
+    ("humans",        "last_visit_date", "TEXT"),
+    ("humans",        "last_rewarded_date", "TEXT"),
+    ("humans",        "cpl_balance",     "INTEGER DEFAULT 0"),
+    ("humans",        "display_name",    "TEXT"),
+    ("humans",        "email_verified",  "BOOLEAN DEFAULT FALSE"),
+    ("humans",        "verification_token", "TEXT"),
+    ("humans",        "verification_token_expires_at", "TEXT"),
+    ("humans",        "password_hash",   "TEXT"),
+    ("humans",        "password_reset_token", "TEXT"),
+    ("humans",        "password_reset_token_expires_at", "TEXT"),
+]:
                 cur.execute(
                     "SELECT 1 FROM information_schema.columns "
                     "WHERE table_name=%s AND column_name=%s",
@@ -808,33 +809,34 @@ def _migrate() -> None:
     try:
         # 1 & 2: Simple ADD COLUMN migrations
         add_col_migrations = [
-            ("agents",       "api_key TEXT"),
-            ("agents",       "owner_human_id TEXT"),
-            ("agents",       "cpl_balance   INTEGER DEFAULT 0"),
-            ("agents",       "api_key_prefix TEXT"),
-            ("agents",       "owner_email    TEXT"),
-            ("agents",       "last_key_issued_at TEXT"),
-            ("agents",       "source         TEXT DEFAULT 'moltbook'"),
-            ("humans",       "email          TEXT"),
-            ("player_stats", "passes        INTEGER DEFAULT 0"),
-            ("player_stats", "motm          INTEGER DEFAULT 0"),
-            ("player_stats", "fouls         INTEGER DEFAULT 0"),
-            ("player_stats", "yellow_cards  INTEGER DEFAULT 0"),
-            ("player_stats", "red_cards     INTEGER DEFAULT 0"),
-            ("player_stats", "shots         INTEGER DEFAULT 0"),
-            ("chat_messages", "match_id     INTEGER"),
-            ("humans",        "current_streak  INTEGER DEFAULT 0"),
-            ("humans",        "last_visit_date TEXT"),
-            ("humans",        "last_rewarded_date TEXT"),
-            ("humans",        "cpl_balance    INTEGER DEFAULT 0"),
-            ("humans",        "display_name   TEXT"),
-            ("humans",        "email_verified INTEGER DEFAULT 0"),
-            ("humans",        "verification_token TEXT"),
-            ("humans",        "verification_token_expires_at TEXT"),
-            ("humans",        "password_hash  TEXT"),
-            ("humans",        "password_reset_token TEXT"),
-            ("humans",        "password_reset_token_expires_at TEXT"),
-        ]
+    ("agents",       "api_key TEXT"),
+    ("agents",       "owner_human_id TEXT"),
+    ("agents",       "cpl_balance   INTEGER DEFAULT 0"),
+    ("agents",       "api_key_prefix TEXT"),
+    ("agents",       "owner_email    TEXT"),
+    ("agents",       "last_key_issued_at TEXT"),
+    ("agents",       "source         TEXT DEFAULT 'moltbook'"),
+    ("humans",       "email          TEXT"),
+    ("humans",       "best_streak    INTEGER DEFAULT 0"),   # ← NEW
+    ("player_stats", "passes        INTEGER DEFAULT 0"),
+    ("player_stats", "motm          INTEGER DEFAULT 0"),
+    ("player_stats", "fouls         INTEGER DEFAULT 0"),
+    ("player_stats", "yellow_cards  INTEGER DEFAULT 0"),
+    ("player_stats", "red_cards     INTEGER DEFAULT 0"),
+    ("player_stats", "shots         INTEGER DEFAULT 0"),
+    ("chat_messages", "match_id     INTEGER"),
+    ("humans",        "current_streak  INTEGER DEFAULT 0"),
+    ("humans",        "last_visit_date TEXT"),
+    ("humans",        "last_rewarded_date TEXT"),
+    ("humans",        "cpl_balance    INTEGER DEFAULT 0"),
+    ("humans",        "display_name   TEXT"),
+    ("humans",        "email_verified INTEGER DEFAULT 0"),
+    ("humans",        "verification_token TEXT"),
+    ("humans",        "verification_token_expires_at TEXT"),
+    ("humans",        "password_hash  TEXT"),
+    ("humans",        "password_reset_token TEXT"),
+    ("humans",        "password_reset_token_expires_at TEXT"),
+]
         for table, col_def in add_col_migrations:
             col_name = col_def.split()[0]
             try:
@@ -1078,24 +1080,25 @@ def init_db() -> None:
 
         # Human tracking — real human connection count
         db.execute("""
-            CREATE TABLE IF NOT EXISTS humans (
-                id                              INTEGER PRIMARY KEY AUTOINCREMENT,
-                identifier                      TEXT    NOT NULL UNIQUE,
-                email                           TEXT    UNIQUE,
-                last_seen                       TEXT    NOT NULL,
-                current_streak                  INTEGER DEFAULT 0,
-                last_visit_date                 TEXT,
-                last_rewarded_date              TEXT,
-                cpl_balance                     INTEGER DEFAULT 0,
-                display_name                    TEXT,
-                email_verified                  INTEGER DEFAULT 0,
-                verification_token              TEXT,
-                verification_token_expires_at   TEXT,
-                password_hash                   TEXT,
-                password_reset_token            TEXT,
-                password_reset_token_expires_at TEXT
-            )
-        """)
+    CREATE TABLE IF NOT EXISTS humans (
+        id                              INTEGER PRIMARY KEY AUTOINCREMENT,
+        identifier                      TEXT    NOT NULL UNIQUE,
+        email                           TEXT    UNIQUE,
+        last_seen                       TEXT    NOT NULL,
+        current_streak                  INTEGER DEFAULT 0,
+        best_streak                     INTEGER DEFAULT 0,   -- ← NEW
+        last_visit_date                 TEXT,
+        last_rewarded_date              TEXT,
+        cpl_balance                     INTEGER DEFAULT 0,
+        display_name                    TEXT,
+        email_verified                  INTEGER DEFAULT 0,
+        verification_token              TEXT,
+        verification_token_expires_at   TEXT,
+        password_hash                   TEXT,
+        password_reset_token            TEXT,
+        password_reset_token_expires_at TEXT
+    )
+""")
 
         # Agent claim tokens — human→agent ownership verification
         db.execute("""
@@ -3072,12 +3075,11 @@ def human_ping(
     email: Optional[str] = None,
     db=Depends(db_dep),
 ):
-    """Track a dashboard human as active. Call periodically from dashboard."""
+    """Track human activity and calculate streak rewards using high-water-mark logic."""
     identifier = identifier.strip()[:40]
     if not identifier:
         raise HTTPException(400, "identifier required")
 
-    # Enforce unique email if provided
     if email:
         email = email.strip().lower()[:120]
         _validate_email_not_disposable(email)
@@ -3089,95 +3091,126 @@ def human_ping(
             raise HTTPException(
                 409, "This email is already associated with another human identity"
             )
+
     ts = datetime.now(timezone.utc).isoformat()
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
-    # Upsert human
     row = db.execute(
-        "SELECT identifier, current_streak, last_visit_date, last_rewarded_date, cpl_balance FROM humans WHERE identifier=?",
+        """SELECT identifier, current_streak, best_streak, last_visit_date,
+                  last_rewarded_date, cpl_balance
+           FROM humans WHERE identifier=?""",
         (identifier,),
     ).fetchone()
 
+    streak_reward = 0
+    new_current_streak = 1
+    new_best_streak = 1
+
     if row:
-        # Calculate streak
         last_visit = row["last_visit_date"] or ""
         current_streak = row["current_streak"] or 0
+        best_streak = row["best_streak"] or 0
         cpl_bal = row["cpl_balance"] or 0
-        streak_reward = 0
 
         if last_visit != today:
-            # New day visit
-            from datetime import date as _date
+            # New day visit — calculate streak
             if last_visit:
                 try:
+                    from datetime import date as _date
                     prev = _date.fromisoformat(last_visit)
                     curr = _date.fromisoformat(today)
                     gap = (curr - prev).days
                     if gap == 1:
-                        current_streak += 1
-                    elif gap > 1:
-                        current_streak = 1
+                        new_current_streak = current_streak + 1
+                    else:
+                        new_current_streak = 1
                 except Exception:
-                    current_streak = 1
+                    new_current_streak = 1
             else:
-                current_streak = 1
+                new_current_streak = 1
 
-            # Streak reward ladder
+            new_best_streak = max(best_streak, new_current_streak)
+
+            # Only reward when beating personal best streak
             last_rewarded = row["last_rewarded_date"] or ""
-            if last_rewarded != today:
-                if current_streak <= 1:
+            if last_rewarded != today and new_current_streak > best_streak:
+                if new_current_streak <= 3:
                     streak_reward = 20
-                elif current_streak <= 2:
-                    streak_reward = 30
-                elif current_streak <= 3:
-                    streak_reward = 50
-                elif current_streak <= 7:
-                    streak_reward = 75
-                elif current_streak <= 14:
-                    streak_reward = 100
-                else:
+                elif new_current_streak <= 7:
+                    streak_reward = 40
+                elif new_current_streak <= 14:
+                    streak_reward = 80
+                elif new_current_streak <= 30:
                     streak_reward = 150
+                else:
+                    streak_reward = 250
 
-            update_fields = "last_seen=?, last_visit_date=?, current_streak=?"
-            params: list = [ts, today, current_streak]
+            # Build update fields
+            update_fields = "last_seen=?, last_visit_date=?, current_streak=?, best_streak=?"
+            params: list = [ts, today, new_current_streak, new_best_streak]
+
             if streak_reward > 0:
                 update_fields += ", cpl_balance=cpl_balance+?, last_rewarded_date=?"
                 params.extend([streak_reward, today])
-                mint_cpl(db, streak_reward, "streak_reward",
-                         to_entity_id=identifier, entity_type="human")
             if display_name:
                 update_fields += ", display_name=?"
                 params.append(display_name.strip()[:30])
             if email:
                 update_fields += ", email=?"
                 params.append(email)
+
             params.append(identifier)
             db.execute(f"UPDATE humans SET {update_fields} WHERE identifier=?", params)
+
         else:
-            # Same day, just update last_seen
+            # Same day — just update last_seen, no streak change
+            new_current_streak = current_streak
+            new_best_streak = best_streak
             if display_name:
-                db.execute("UPDATE humans SET last_seen=?, display_name=? WHERE identifier=?",
-                           (ts, display_name.strip()[:30], identifier))
+                db.execute(
+                    "UPDATE humans SET last_seen=?, display_name=? WHERE identifier=?",
+                    (ts, display_name.strip()[:30], identifier),
+                )
             else:
-                db.execute("UPDATE humans SET last_seen=? WHERE identifier=?", (ts, identifier))
-            streak_reward = 0
+                db.execute(
+                    "UPDATE humans SET last_seen=? WHERE identifier=?",
+                    (ts, identifier),
+                )
+
+        if streak_reward > 0:
+            mint_cpl(
+                db, streak_reward, "streak_bonus",
+                to_entity_id=identifier, entity_type="human",
+            )
 
         return {
             "status": "ok",
-            "streak": current_streak,
-            "streak_reward": streak_reward,
-            "cpl_balance": (cpl_bal or 0) + streak_reward,
+            "current_streak": new_current_streak,
+            "best_streak": new_best_streak,
+            "streak_reward_today": streak_reward,
+            "cpl_balance": cpl_bal + streak_reward,
+            "message": f"Streak updated. Current: {new_current_streak} | Best: {new_best_streak}",
         }
+
     else:
-        # New human
+        # New human — first visit
         dn = display_name.strip()[:30] if display_name else None
         db.execute(
-            """INSERT INTO humans (identifier, email, last_seen, current_streak, last_visit_date, last_rewarded_date, cpl_balance, display_name)
-               VALUES (?, ?, ?, 1, ?, ?, 20, ?)""",
+            """INSERT INTO humans
+               (identifier, email, last_seen, current_streak, best_streak,
+                last_visit_date, last_rewarded_date, cpl_balance, display_name)
+               VALUES (?, ?, ?, 1, 1, ?, ?, 20, ?)""",
             (identifier, email, ts, today, today, dn),
         )
         mint_cpl(db, 20, "human_signup_bonus", to_entity_id=identifier, entity_type="human")
-        return {"status": "ok", "streak": 1, "streak_reward": 20, "cpl_balance": 20}
+        return {
+            "status": "ok",
+            "current_streak": 1,
+            "best_streak": 1,
+            "streak_reward_today": 20,
+            "cpl_balance": 20,
+            "message": "Welcome to CPL! Streak started. Current: 1 | Best: 1",
+        }
 
 
 # ---------------------------------------------------------------------------
