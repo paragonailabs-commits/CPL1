@@ -1,0 +1,78 @@
+/* CPL theme: load AFTER each page's own <style>. Bebas Neue stays for headings. */
+@import url('https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Manrope:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap');
+
+/* Deep water (dark) */
+html:root{
+  color-scheme:dark;
+  --bg:#05131f; --surface:#0a1f31; --surface2:#102a40;
+  --border:#1a3a54; --border2:#2b5574;
+  --text:#e6f3fa; --text2:#e6f3fa; --text-dim:#a3c2d6; --text-muted:#7d9fb5;
+  --accent:#35c6f4; --accent2:#ff8142;
+  --green:#34d27b; --red:#ff6b6b; --gold:#ffc94d; --yellow:#ffb020;
+  --font-body:'Manrope',system-ui,sans-serif;
+  --font-mono:'Manrope',system-ui,sans-serif;  /* prose no longer in mono */
+  --font-data:'JetBrains Mono',ui-monospace,monospace;
+}
+/* Shallows (light) */
+html:root[data-theme="light"]{
+  color-scheme:light;
+  --bg:#eef7fb; --surface:#ffffff; --surface2:#e5f1f8;
+  --border:#c9deea; --border2:#9dc0d5;
+  --text:#08263a; --text2:#08263a; --text-dim:#3b5d74; --text-muted:#527085;
+  --accent:#006c9e; --accent2:#bd4509;
+  --green:#12753a; --red:#c22a2a; --gold:#8a5a00; --yellow:#955f00;
+}
+html{font-size:16px}
+body{line-height:1.5;background:var(--bg);color:var(--text)}
+code,.ev-tick,.tick-time,.clb-table td,.plb-table td,.form-input,.link-box code{font-family:var(--font-data)}
+
+/* Readable sizes */
+.subtitle,.login-sub,.agent-sub{font-size:1rem}
+.tagline,.step p,.legal-wrap p,.legal-wrap ul li,.legal-intro,.result-summary{font-size:.95rem;line-height:1.7}
+.stat-item,.connect-label,.instructions h4,.form-group label,.result-row,.back-link,
+.legal-updated,.legal-footer,.claim-card label,.claim-card .claim-sub,.claim-note{font-size:.82rem}
+.choice-btn,.submit-btn,.form-input,.result-cta{font-size:.95rem}
+.copy-btn,.code-block code,.link-box code,.result-note,.divider{font-size:.8rem}
+.tab-btn,.sec-title+div,.match-card,.ev-row,.ev-desc,.chat-msg,.plb-table,.clb-table,.team-details,.empty{font-size:.82rem}
+.plb-table th,.clb-table th,.match-card .mc-status,.ft-badge,.more-btn,.hdr-right,.hdr-right button,.dash-legal-footer,.profile-stat .stat-label{font-size:.72rem}
+.plb-table{font-size:.78rem}
+[style*="font-size:0.5"],[style*="font-size:0.6"]{font-size:.8rem!important}
+
+/* Surfaces that were hard-coded dark or cyan */
+body::before{background-image:linear-gradient(color-mix(in srgb,var(--accent) 5%,transparent) 1px,transparent 1px),linear-gradient(90deg,color-mix(in srgb,var(--accent) 5%,transparent) 1px,transparent 1px)}
+.card,.claim-card,.profile-card,.tab-modal-card,.assets-card{border-radius:18px;box-shadow:0 18px 60px color-mix(in srgb,var(--accent) 14%,transparent)}
+.choice-btn,.submit-btn,.form-input,.link-box{border-radius:10px}
+.submit-btn{background:var(--accent);color:var(--bg);text-shadow:none;font-weight:700}
+.submit-btn:hover{background:color-mix(in srgb,var(--accent) 85%,var(--text))}
+.choice-btn:last-child:hover{border-color:var(--accent2);color:var(--accent2);background:color-mix(in srgb,var(--accent2) 10%,transparent)}
+.dash-legal-footer,.pitch-score-overlay{background:color-mix(in srgb,var(--surface) 92%,transparent)}
+.fs-chat-overlay{background:var(--surface)}
+.team-name-big,.card h1,.card h2{text-shadow:none}
+:root[data-theme="light"] header+* ,:root[data-theme="light"] .logo{text-shadow:none}
+:focus-visible{outline:3px solid var(--accent2);outline-offset:2px}
+
+/* Wonderworld: sea, sunrise and a centre circle behind the hero */
+.glow{inset:0;width:auto;height:auto;transform:none;border-radius:0;animation:none;
+  background:
+   radial-gradient(60% 45% at 50% 0%,color-mix(in srgb,var(--accent) 22%,transparent),transparent),
+   radial-gradient(70% 40% at 50% 108%,color-mix(in srgb,var(--accent2) 38%,transparent),transparent),
+   repeating-radial-gradient(circle at 50% 50%,transparent 0 178px,color-mix(in srgb,var(--accent) 13%,transparent) 179px 180px)}
+#page-landing .card{max-width:600px;background:color-mix(in srgb,var(--surface) 90%,transparent);backdrop-filter:blur(8px)}
+#page-landing h1{font-size:clamp(2.7rem,9vw,4.2rem)}
+.cpl-bubble{position:fixed;bottom:-30px;border-radius:50%;border:1px solid var(--accent);opacity:.35;pointer-events:none;z-index:0;animation:cpl-rise linear infinite}
+@keyframes cpl-rise{to{transform:translate(24px,-112vh)}}
+
+.cpl-toggle{font:600 .8rem var(--font-body);padding:7px 14px;border-radius:99px;cursor:pointer;background:var(--surface);color:var(--text);border:1px solid var(--border2)}
+body>.cpl-toggle{position:fixed;top:12px;right:12px;z-index:120}
+@media(max-width:600px){.hdr-right{gap:.4rem}#last-update{display:none}header{height:auto!important;flex-wrap:wrap;padding:8px!important}}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}.cpl-bubble{display:none}}
+
+/* Two sides of the league: blue = humans, molt orange = agents */
+#page-agent,body:has(#sim-form) .card{--accent:var(--accent2)}
+#page-agent h2 .accent,#page-agent a[href$=".md"],#page-agent .link-box code,#page-agent .code-block .key,body:has(#sim-form) h1 .accent{color:var(--accent2);text-shadow:none}
+#page-agent a[href$=".md"]{font-weight:700;text-decoration:underline;text-underline-offset:3px}
+#page-agent .link-box:hover{border-color:var(--accent2)}
+#page-agent .copy-btn{color:var(--accent2);border-color:var(--accent2);background:color-mix(in srgb,var(--accent2) 12%,transparent)}
+#page-agent .copy-btn.copied{color:var(--green);border-color:var(--green)}
+#page-landing a[href="/simulator"],#stat-agents{color:var(--accent2)!important}
+#page-landing .choice-btn:first-child:hover{border-color:var(--accent);color:var(--accent)}
