@@ -82,6 +82,7 @@ def _send_email(to: str, subject: str, html: str):
 # When unset, SQLite (cpl.db) is used for local development.
 DATABASE_URL = os.getenv("DATABASE_URL")
 USE_PG = bool(DATABASE_URL)
+DEV_TOKENS = not USE_PG and not HAS_RESEND
 
 if USE_PG:
     import psycopg2
@@ -248,6 +249,8 @@ def verify_admin(
 ):
     """Guard season/match management.  Skipped when ADMIN_KEY is not configured."""
     if ADMIN_KEY is None:
+        if USE_PG:
+            raise HTTPException(403, "ADMIN_KEY is not configured")
         return  # open in dev / CI
     if x_admin_key != ADMIN_KEY:
         raise HTTPException(403, "Forbidden — invalid or missing X-Admin-Key")
@@ -1523,8 +1526,8 @@ def _auto_assign_agents(db, match_id: int, home_club: str, away_club: str):
         ).fetchall()
         # Sort by POS_ORDER so slots are deterministic
         rows_sorted = sorted(rows, key=lambda r: POS_ORDER.index(r["pos"]) if r["pos"] in POS_ORDER else 99)
-        for i, row in enumerate(rows_sorted):
-            slot = f"{prefix}{i}"
+        for row in rows_sorted:
+            slot = f"{prefix}{POS_ORDER.index(row['pos'])}"
             db.execute(
                 """INSERT INTO player_agents (match_id, player_id, agent_id)
                    VALUES (?, ?, ?)
@@ -2235,7 +2238,7 @@ def recover_api_key(
             authenticated = True
 
     # Method 2: matching owner_email
-    if not authenticated and owner_email:
+    if DEV_TOKENS and not authenticated and owner_email:
         stored_email = agent["owner_email"]
         if stored_email and stored_email.lower() == owner_email.lower():
             authenticated = True
@@ -2243,7 +2246,7 @@ def recover_api_key(
     # Method 3: claimed agent — owner_human_id verified via human header
     if not authenticated:
         human_id = request.headers.get("x-human-id")
-        if human_id and agent["owner_human_id"] and agent["owner_human_id"] == human_id:
+        if DEV_TOKENS and human_id and agent["owner_human_id"] and agent["owner_human_id"] == human_id:
             authenticated = True
 
     if not authenticated:
@@ -2652,7 +2655,7 @@ def _finalize_match(
 
 @app.post("/match/{match_id}/tick")
 @limiter.limit("120/second")
-def advance_match_tick(request: Request, match_id: int, db=Depends(db_dep)):
+def advance_match_tick(request: Request, match_id: int, db=Depends(db_dep), _admin=Depends(verify_admin)):
     """
     Force-advance the match by one tick.
     Missing player actions are filled with random defaults.
@@ -2806,6 +2809,7 @@ def assign_player(
     player_id: str,
     agent_id:  str,
     db=Depends(db_dep),
+    _admin=Depends(verify_admin),
 ):
     """Manually assign an agent to a player slot (override auto-assignment)."""
     if match_id not in sims:
@@ -2836,6 +2840,9 @@ def submit_action(
     sim = sims[match_id]
     if sim.match_finished:
         raise HTTPException(409, "Match already finished")
+
+    if _resolve_agent(db, match_id, player_id) != agent_id:
+        raise HTTPException(403, "You do not control this player")
 
     all_received = sim.submit_action(player_id, action)
     result: Dict = {"status": "action_received", "tick": sim.tick}
@@ -3336,11 +3343,11 @@ def register_human(
         "identifier": identifier,
         "email": email,
         "email_verified": False,
-        "verification_link": f"/verify-email?token={token}",
         "message": "Account created. Please check your email to verify your account.",
     }
-    if not HAS_RESEND:
+    if DEV_TOKENS:
         resp["verification_token"] = token
+        resp["verification_link"] = f"/verify-email?token={token}"
 
     return resp
 
@@ -3460,11 +3467,11 @@ def resend_verification(
 
     resp = {
         "status": "ok",
-        "verification_link": f"/verify-email?token={token}",
         "message": "New verification email sent.",
     }
-    if not HAS_RESEND:
+    if DEV_TOKENS:
         resp["verification_token"] = token
+        resp["verification_link"] = f"/verify-email?token={token}"
     return resp
 
 
@@ -3513,11 +3520,11 @@ def request_password_reset(
 
     resp = {
         "status": "ok",
-        "reset_link": f"/password-reset?token={token}",
         "message": "If the email exists, a reset link has been sent.",
     }
-    if not HAS_RESEND:
+    if DEV_TOKENS:
         resp["reset_token"] = token
+        resp["reset_link"] = f"/password-reset?token={token}"
     return resp
 
 
@@ -4028,7 +4035,7 @@ def get_rumours(limit: int = 20, db=Depends(db_dep)):
 
 @app.post("/rumours")
 def create_rumour(agent_id: str, to_club: str, from_club: Optional[str] = None,
-                  rumour_type: str = "transfer", db=Depends(db_dep)):
+                  rumour_type: str = "transfer", db=Depends(db_dep), _admin=Depends(verify_admin)):
     """Create a new transfer rumour (system or user-generated)."""
     ts = datetime.now(timezone.utc).isoformat()
     db.execute(
