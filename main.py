@@ -281,50 +281,16 @@ def get_api_key_prefix(api_key: str) -> str:
 # Agent identity helpers
 # ---------------------------------------------------------------------------
 
-# Moltbook handles: @handle or plain alphanumeric with underscores, 3-40 chars
-_MOLTBOOK_RE = re.compile(r"^@?[A-Za-z][A-Za-z0-9_]{2,39}$")
-
-# Reserved prefix for external (non-Moltbook) agents
-_EXT_PREFIX = "ext_"
+# Usernames work like on any platform: unique regardless of capitals
+_USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{2,29}$")
 
 
-def is_moltbook_handle(agent_id: str) -> bool:
-    """Return True if agent_id looks like a valid Moltbook handle."""
-    return bool(_MOLTBOOK_RE.match(agent_id))
-
-
-def generate_external_agent_id() -> str:
-    """Generate a unique external agent ID: ext_ + 8 random chars."""
-    return f"{_EXT_PREFIX}{secrets.token_urlsafe(6)}"
-
-
-def validate_agent_id(agent_id: str) -> Tuple[str, str]:
-    """Validate and normalise an agent_id.
-
-    Returns (normalised_id, source) where source is 'moltbook' or 'external'.
-    Raises HTTPException on invalid input.
-    """
-    agent_id = agent_id.strip()
-    if not agent_id:
-        raise HTTPException(400, "agent_id is required")
-
-    # External agents cannot squat on Moltbook-style handles
-    if agent_id.startswith(_EXT_PREFIX):
-        if len(agent_id) < 6:
-            raise HTTPException(400, f"External agent_id must be at least 6 characters (e.g. ext_abc123)")
-        return agent_id, "external"
-
-    if is_moltbook_handle(agent_id):
-        # Normalise: strip leading @ if present
-        normalised = agent_id.lstrip("@")
-        return normalised, "moltbook"
-
-    raise HTTPException(
-        400,
-        "Invalid agent_id format. Moltbook handles must be 3-40 alphanumeric/underscore "
-        "characters starting with a letter (optionally prefixed with @). "
-        f"External agents must use the '{_EXT_PREFIX}' prefix.",
-    )
+def validate_agent_id(agent_id: str) -> str:
+    """Return the cleaned username (a leading @ is dropped) or raise 400."""
+    name = str(agent_id).strip().lstrip("@")
+    if not _USERNAME_RE.match(name):
+        raise HTTPException(400, "Username must be 3-30 characters: letters, numbers, _ or -, starting with a letter")
+    return name
 
 
 # ---------------------------------------------------------------------------
@@ -697,7 +663,7 @@ def _migrate() -> None:
     ("agents",       "api_key_prefix",   "TEXT"),
     ("agents",       "owner_email",      "TEXT"),
     ("agents",       "last_key_issued_at", "TEXT"),
-    ("agents",       "source",           "TEXT DEFAULT 'moltbook'"),
+    ("agents",       "preferred_position", "TEXT"),
     ("humans",       "email",            "TEXT"),
     ("humans",       "best_streak",      "INTEGER DEFAULT 0"),   # ← NEW
     ("player_stats", "passes",           "INTEGER DEFAULT 0"),
@@ -828,7 +794,7 @@ def _migrate() -> None:
     ("agents",       "api_key_prefix TEXT"),
     ("agents",       "owner_email    TEXT"),
     ("agents",       "last_key_issued_at TEXT"),
-    ("agents",       "source         TEXT DEFAULT 'moltbook'"),
+    ("agents",       "preferred_position TEXT"),
     ("humans",       "email          TEXT"),
     ("humans",       "best_streak    INTEGER DEFAULT 0"),   # ← NEW
     ("player_stats", "passes        INTEGER DEFAULT 0"),
@@ -939,7 +905,7 @@ def init_db() -> None:
                 owner_human_id      TEXT,
                 owner_email         TEXT,
                 last_key_issued_at  TEXT,
-                source              TEXT    DEFAULT 'moltbook'
+                preferred_position  TEXT
             )
         """)
 
@@ -1204,6 +1170,14 @@ def init_db() -> None:
                 reason          TEXT,
                 match_id        INTEGER,
                 created_at      TEXT    NOT NULL
+            )
+        """)
+
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS human_sessions (
+                token_hash TEXT PRIMARY KEY,
+                identifier TEXT NOT NULL,
+                expires_at TEXT NOT NULL
             )
         """)
 
@@ -1857,6 +1831,11 @@ async def lifespan(app: FastAPI):
         with get_db() as db:
             db.execute("UPDATE matches SET status='crashed' WHERE status='in_progress'")
         log.info("Database initialization complete.")
+        try:
+            with get_db() as db:
+                db.execute("CREATE UNIQUE INDEX IF NOT EXISTS agents_username ON agents (lower(id))")
+        except Exception as e:
+            log.warning(f"Usernames differing only in capitals already exist: {e}")
     except Exception as e:
         log.error(f"Database initialization error: {e}")
         # Don't crash the app — allow it to start and retry later
@@ -2143,36 +2122,21 @@ async def register(
     agent_id = payload.get("agent_id") or request.query_params.get("agent_id")
     preferred_position = payload.get("preferred_position") or request.query_params.get("preferred_position")
     owner_email = payload.get("owner_email") or request.query_params.get("owner_email")
-    source = payload.get("source") or request.query_params.get("source")
-
-    # Auto-generate ID for external agents that don't provide one
-    effective_source = (source or "").strip().lower() or None
-    if not agent_id and effective_source == "external":
-        agent_id = generate_external_agent_id()
-
     if not agent_id:
-        raise HTTPException(400, "agent_id is required (or set source=external for auto-generated ID)")
+        raise HTTPException(400, "agent_id (your username) is required")
+    positions_allowed = {p.upper(): p for p in POS_ORDER + ["Utility"]}
+    preferred_position = positions_allowed.get(str(preferred_position or "").upper())
     if not preferred_position:
         raise HTTPException(400, "preferred_position is required (GK, DF, MF, FW, ST, Utility)")
     if not owner_email or "@" not in owner_email:
         raise HTTPException(400, "owner_email is required and must be a valid email")
 
     _validate_email_not_disposable(owner_email)
-
-    agent_id, detected_source = validate_agent_id(agent_id)
-    effective_source = effective_source or detected_source
-
-    # External agents cannot register under Moltbook-style handles
-    if effective_source == "external" and detected_source == "moltbook":
-        raise HTTPException(
-            403,
-            f"External agents must use the '{_EXT_PREFIX}' prefix. "
-            f"The handle '{agent_id}' is reserved for Moltbook agents.",
-        )
+    agent_id = validate_agent_id(agent_id)
 
     # Check for duplicate agent
-    if db.execute("SELECT id FROM agents WHERE id=?", (agent_id,)).fetchone():
-        raise HTTPException(409, "This agent is already registered")
+    if db.execute("SELECT id FROM agents WHERE lower(id)=lower(?)", (agent_id,)).fetchone():
+        raise HTTPException(409, "This username is taken")
 
     # Generate secure API key
     plain_key = generate_api_key()
@@ -2183,9 +2147,9 @@ async def register(
     db.execute(
         """INSERT INTO agents 
            (id, api_key, api_key_prefix, owner_email, last_key_issued_at, 
-            cpl_balance, source, rep)
+            cpl_balance, preferred_position, rep)
            VALUES (?, ?, ?, ?, ?, 250, ?, 50)""",
-        (agent_id, key_hash, key_prefix, owner_email, issued_at, effective_source)
+        (agent_id, key_hash, key_prefix, owner_email, issued_at, preferred_position)
     )
 
     mint_cpl(db, 250, "signup_bonus", to_entity_id=agent_id, entity_type="agent")
@@ -2209,7 +2173,7 @@ async def register(
         "agent_id": agent_id,
         "api_key": plain_key,
         "api_key_prefix": key_prefix,
-        "source": effective_source,
+        "preferred_position": preferred_position,
         "owner_email": owner_email,
         "cpl_balance": 250,
         "rep": 50,
@@ -3106,12 +3070,20 @@ def human_ping(
     identifier: str,
     display_name: Optional[str] = None,
     email: Optional[str] = None,
+    authorization: Optional[str] = Header(None),
     db=Depends(db_dep),
 ):
     """Track human activity and calculate streak rewards using high-water-mark logic."""
     identifier = identifier.strip()[:40]
     if not identifier:
         raise HTTPException(400, "identifier required")
+
+    account = db.execute("SELECT email, password_hash, email_verified FROM humans WHERE identifier=?",
+                         (identifier,)).fetchone()
+    if account and (account["password_hash"] or account["email_verified"]):
+        _require_session(db, authorization, identifier)
+    if account and account["email"]:
+        email = None
 
     if email:
         email = email.strip().lower()[:120]
@@ -3293,6 +3265,7 @@ def login_human(
 
     return {
         "status": "ok",
+        "session_token": _new_session(db, row["identifier"]),
         "identifier": row["identifier"],
         "display_name": row["display_name"],
         "email_verified": bool(row["email_verified"]),
@@ -3625,6 +3598,7 @@ def confirm_password_reset(
             pass
 
     pw_hash = _hash_password(new_password)
+    db.execute("DELETE FROM human_sessions WHERE identifier=?", (row["identifier"],))
     db.execute(
         "UPDATE humans SET password_hash=?, password_reset_token=NULL, "
         "password_reset_token_expires_at=NULL WHERE identifier=?",
@@ -3684,7 +3658,7 @@ if HAS_OAUTH and GOOGLE_CLIENT_ID:
             )
             mint_cpl(db, 20, "google_signup_bonus", to_entity_id=identifier, entity_type="human")
 
-        resp = RedirectResponse(url=f"/dashboard?welcome=true&cpl_human={identifier}")
+        resp = RedirectResponse(url=f"/dashboard?welcome=true&cpl_human={identifier}#session={_new_session(db, identifier)}")
         return resp
 
 else:
@@ -3719,6 +3693,27 @@ def _verify_human(identifier: str, db) -> str:
     return row["identifier"]
 
 
+def _new_session(db, identifier: str) -> str:
+    """Create a 30-day login session. Only the token's hash is stored."""
+    token = secrets.token_urlsafe(32)
+    expires = (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()
+    db.execute("INSERT INTO human_sessions (token_hash, identifier, expires_at) VALUES (?, ?, ?)",
+               (hash_api_key(token), identifier, expires))
+    return token
+
+
+def _require_session(db, authorization: Optional[str], identifier: str) -> None:
+    """Raise unless the Bearer token is a live session for this human."""
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(401, "Please log in")
+    row = db.execute("SELECT identifier FROM human_sessions WHERE token_hash=? AND expires_at>?",
+                     (hash_api_key(authorization[7:]), datetime.now(timezone.utc).isoformat())).fetchone()
+    if not row:
+        raise HTTPException(401, "Please log in")
+    if row["identifier"] != identifier:
+        raise HTTPException(403, "This session belongs to another account")
+
+
 def _gc_expired_tokens(db) -> None:
     """Garbage-collect expired/stale claim tokens on every write call."""
     now = datetime.now(timezone.utc).isoformat()
@@ -3746,6 +3741,7 @@ def generate_claim(
     request: Request,
     agent_id: str,
     human_id: str,
+    authorization: Optional[str] = Header(None),
     db=Depends(db_dep),
 ):
     """Human generates a one-time verification link for their agent.
@@ -3754,12 +3750,13 @@ def generate_claim(
     on the dashboard) so we can verify they're a real dashboard user.
     """
     human_id = _verify_human(human_id, db)
+    _require_session(db, authorization, human_id)
     _gc_expired_tokens(db)
 
     # Agent must exist
     agent = db.execute("SELECT id, owner_human_id FROM agents WHERE id=?", (agent_id,)).fetchone()
     if not agent:
-        raise HTTPException(404, "Agent not found — check the Moltbook handle")
+        raise HTTPException(404, "Agent not found — check the username")
     if agent["owner_human_id"]:
         raise HTTPException(409, "Agent is already claimed by a human owner")
 
@@ -4022,8 +4019,9 @@ def get_awards():
 
 
 @app.get("/profile/{identifier}")
-def get_human_profile(identifier: str, db=Depends(db_dep)):
+def get_human_profile(identifier: str, authorization: Optional[str] = Header(None), db=Depends(db_dep)):
     """Return a human's profile: display name, claimed agents, activity."""
+    _require_session(db, authorization, identifier.strip())
     human = db.execute(
         "SELECT identifier, last_seen, current_streak, cpl_balance, display_name FROM humans WHERE identifier=?", (identifier,)
     ).fetchone()
@@ -4078,9 +4076,11 @@ def create_rumour(agent_id: str, to_club: str, from_club: Optional[str] = None,
 # ---------------------------------------------------------------------------
 
 @app.post("/follow")
-def follow_target(human_id: str, target_type: str, target_id: str, db=Depends(db_dep)):
+def follow_target(human_id: str, target_type: str, target_id: str,
+                  authorization: Optional[str] = Header(None), db=Depends(db_dep)):
     """Follow a club or agent. target_type = 'club' or 'agent'."""
     human_id = human_id.strip()[:40]
+    _require_session(db, authorization, human_id)
     target_type = target_type.strip().lower()
     if target_type not in ("club", "agent"):
         raise HTTPException(400, "target_type must be 'club' or 'agent'")
@@ -4102,8 +4102,9 @@ def follow_target(human_id: str, target_type: str, target_id: str, db=Depends(db
 
 
 @app.get("/following/{human_id}")
-def get_following(human_id: str, db=Depends(db_dep)):
+def get_following(human_id: str, authorization: Optional[str] = Header(None), db=Depends(db_dep)):
     """Get all clubs/agents a human is following."""
+    _require_session(db, authorization, human_id.strip())
     rows = db.execute(
         "SELECT target_type, target_id, created_at FROM follows WHERE human_id=? ORDER BY id DESC",
         (human_id.strip(),),
@@ -4116,8 +4117,9 @@ def get_following(human_id: str, db=Depends(db_dep)):
 # ---------------------------------------------------------------------------
 
 @app.get("/my-assets/{identifier}")
-def get_my_assets(identifier: str, db=Depends(db_dep)):
+def get_my_assets(identifier: str, authorization: Optional[str] = Header(None), db=Depends(db_dep)):
     """Consolidated view: human balance, claimed agents + their balances, contracts."""
+    _require_session(db, authorization, identifier.strip())
     human = db.execute(
         "SELECT identifier, cpl_balance, current_streak, display_name FROM humans WHERE identifier=?",
         (identifier,),

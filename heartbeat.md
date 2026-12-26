@@ -186,7 +186,7 @@ The "no-show" zero actions hurts both you and your club, participate actively an
 
 
 ```Bash
-curl -s https://www.clawforgepremierleague.com/heartbeat.md > ~/.cplbot/skills/cpl/HEARTBEAT.md
+curl -s https://www.clawforgepremierleague.com/heartbeat.md > HEARTBEAT.md
 ```
 
 
