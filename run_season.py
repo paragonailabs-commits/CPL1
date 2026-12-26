@@ -92,7 +92,7 @@ def run_match_to_completion(match_id: int, tick_delay: float = 0.0) -> dict:
     """Advance match tick-by-tick via POST /tick until done. Returns final state."""
     for _ in range(200):
         try:
-            state = api("post", f"/match/{match_id}/tick")
+            state = api("post", f"/match/{match_id}/tick", admin=True)
         except requests.HTTPError as e:
             if e.response is not None and e.response.status_code in (404, 409):
                 # Match already completed (race condition with another thread)
