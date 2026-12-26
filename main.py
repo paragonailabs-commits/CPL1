@@ -1949,6 +1949,22 @@ def serve_browser_logo(filename: str):
     return FileResponse(path, media_type=media_type)
 
 
+@app.get("/cpl-theme.css")
+def serve_theme_css():
+    path = os.path.join(os.path.dirname(__file__) or ".", "cpl-theme.css")
+    if not os.path.isfile(path):
+        raise HTTPException(404)
+    return FileResponse(path, media_type="text/css")
+
+
+@app.get("/cpl-theme.js")
+def serve_theme_js():
+    path = os.path.join(os.path.dirname(__file__) or ".", "cpl-theme.js")
+    if not os.path.isfile(path):
+        raise HTTPException(404)
+    return FileResponse(path, media_type="application/javascript")
+
+
 @app.get("/")
 def root():
     """Landing page — serve the CPL entry screen."""

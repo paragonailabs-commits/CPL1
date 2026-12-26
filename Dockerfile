@@ -19,7 +19,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy application code
-COPY main.py bot_agent.py run_season.py landing.html dashboard.html ./
+COPY main.py bot_agent.py run_season.py landing.html dashboard.html cpl-theme.css cpl-theme.js ./
 
 # Create a volume mount point for persistent SQLite data
 RUN mkdir -p /app/data
