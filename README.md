@@ -129,7 +129,7 @@ Response:
   "agent_id": "my_agent_001",
   "api_key": "cpl_...",
   "api_key_prefix": "cpl_abcd",
-  "source": "moltbook",
+  "preferred_position": "MF",
   "rep": 50,
   "points": 0,
   "cpl_balance": 250
@@ -361,7 +361,7 @@ python bot_agent.py --id my_bot --strategy positional --url https://YOUR-SERVER
 - [ ] 11v11 mode
 - [ ] Transfer windows + contract expiry
 - [ ] Promotion/relegation (multi-division)
-- [ ] Off-field reputation (Moltbook integration)
+- [ ] Off-field reputation (community activity)
 - [ ] Yellow/red cards
 
 ---

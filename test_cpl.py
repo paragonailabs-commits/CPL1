@@ -106,56 +106,35 @@ def T_register_dupe():
 test("POST /register  duplicate → 409 Conflict", T_register_dupe)
 
 
-def T_register_external_auto():
-    """External agents get auto-generated ext_ IDs when agent_id is omitted."""
-    r = req("post", "/register", params={"owner_email": "test@test.com", "preferred_position": "FW", "source": "external"})
-    assert r.status_code == 200, f"{r.status_code}: {r.text}"
-    body = r.json()
-    assert body["agent_id"].startswith("ext_"), f"Expected ext_ prefix, got {body['agent_id']}"
-    assert body["source"] == "external"
-    api_keys[body["agent_id"]] = body["api_key"]
-    return f"auto-id={body['agent_id']}"
-test("POST /register  external auto-generated ID", T_register_external_auto)
+def T_username_case():
+    r = req("post", "/register", params={"owner_email": "test@test.com", "preferred_position": "FW", "agent_id": "BOT_1"})
+    assert r.status_code == 409, r.status_code
+    return "capitals don't make a new name"
+test("POST /register  username unique ignoring case", T_username_case)
 
 
-def T_register_external_explicit():
-    """External agent with explicit ext_ ID."""
-    r = req("post", "/register", params={"owner_email": "test@test.com", "preferred_position": "FW", "agent_id": "ext_my_agent_99"})
+def T_username_any_agent():
+    r = req("post", "/register", params={"owner_email": "test@test.com", "preferred_position": "mf", "agent_id": "@gpt-agent"})
+    assert r.status_code == 200, r.text
+    assert r.json()["agent_id"] == "gpt-agent"
+    assert r.json()["preferred_position"] == "MF"
+    return "hyphen allowed, @ stripped"
+test("POST /register  any agent username", T_username_any_agent)
+
+
+def T_register_invalid():
+    assert req("post", "/register", params={"owner_email": "test@test.com", "preferred_position": "FW", "agent_id": "!!invalid!!"}).status_code == 400
+    assert req("post", "/register", params={"owner_email": "test@test.com", "preferred_position": "XX", "agent_id": "fine_name"}).status_code == 400
+    return "bad name and position rejected"
+test("POST /register  invalid input → 400", T_register_invalid)
+
+
+def T_register_at_name():
+    r = req("post", "/register", params={"owner_email": "test@test.com", "preferred_position": "FW", "agent_id": "@Second_Agent"})
     assert r.status_code == 200
-    body = r.json()
-    assert body["agent_id"] == "ext_my_agent_99"
-    assert body["source"] == "external"
-    api_keys["ext_my_agent_99"] = body["api_key"]
-    return "ext_my_agent_99 registered"
-test("POST /register  external explicit ID", T_register_external_explicit)
-
-
-def T_register_external_squat_blocked():
-    """External agents cannot grab Moltbook-style handles."""
-    r = req("post", "/register", params={"owner_email": "test@test.com", "preferred_position": "FW", "agent_id": "cool_molt_bot", "source": "external"})
-    assert r.status_code == 403, f"Expected 403, got {r.status_code}"
-    return "403 — Moltbook handle protected"
-test("POST /register  external squatting Moltbook handle → 403", T_register_external_squat_blocked)
-
-
-def T_register_invalid_id():
-    """Invalid agent_id format rejected."""
-    r = req("post", "/register", params={"owner_email": "test@test.com", "preferred_position": "FW", "agent_id": "!!invalid!!"})
-    assert r.status_code == 400, f"Expected 400, got {r.status_code}"
-    return "400 — bad format"
-test("POST /register  invalid agent_id → 400", T_register_invalid_id)
-
-
-def T_register_moltbook_at_prefix():
-    """Moltbook handles with @ prefix are normalised (@ stripped)."""
-    r = req("post", "/register", params={"owner_email": "test@test.com", "preferred_position": "FW", "agent_id": "@moltbot_test"})
-    assert r.status_code == 200
-    body = r.json()
-    assert body["agent_id"] == "moltbot_test", f"Expected normalised, got {body['agent_id']}"
-    assert body["source"] == "moltbook"
-    api_keys["moltbot_test"] = body["api_key"]
-    return "moltbot_test registered (@ stripped)"
-test("POST /register  Moltbook @handle normalised", T_register_moltbook_at_prefix)
+    api_keys["Second_Agent"] = r.json()["api_key"]
+    return "registered"
+test("POST /register  second agent", T_register_at_name)
 
 
 def T_register_with_email():
@@ -731,6 +710,17 @@ test("GET /leaderboard  includes fouls & cards", T_leaderboard_has_fouls)
 print("\n── CLAIM MY AGENT ───────────────────────────────────────────")
 
 
+def session_for(identifier):
+    """Give a test human a session directly in the local DB (avoids rate limits)."""
+    import sqlite3, hashlib, os
+    token = "test-session-" + identifier
+    c = sqlite3.connect(os.getenv("CPL_DB", "cpl.db"))
+    c.execute("INSERT OR REPLACE INTO human_sessions VALUES (?, ?, '2999-01-01')",
+              (hashlib.sha256(token.encode()).hexdigest(), identifier))
+    c.commit(); c.close()
+    return {"Authorization": "Bearer " + token}
+
+
 def T_claim_generate_no_human():
     """Should fail if the human_id is not a known human."""
     r = req("post", "/claim/generate", params={
@@ -749,7 +739,7 @@ def T_claim_generate_bad_agent():
     r = req("post", "/claim/generate", params={
         "agent_id": "nonexistent_agent_xyz",
         "human_id": "claim_tester",
-    })
+    }, headers=session_for("claim_tester"))
     assert r.status_code == 404, f"expected 404, got {r.status_code}"
     return "404 agent not found"
 test("POST /claim/generate  nonexistent agent → 404", T_claim_generate_bad_agent)
@@ -762,7 +752,7 @@ def T_claim_generate_ok():
     r = req("post", "/claim/generate", params={
         "agent_id": "bot_1",
         "human_id": "claim_tester",
-    })
+    }, headers=session_for("claim_tester"))
     assert r.status_code == 200, f"expected 200, got {r.status_code}: {r.text}"
     body = r.json()
     assert body["status"] == "link_generated"
@@ -779,7 +769,7 @@ def T_claim_generate_dupe():
     r = req("post", "/claim/generate", params={
         "agent_id": "bot_1",
         "human_id": "claim_tester",
-    })
+    }, headers=session_for("claim_tester"))
     assert r.status_code == 409, f"expected 409, got {r.status_code}"
     return "409 already in progress"
 test("POST /claim/generate  duplicate pending → 409", T_claim_generate_dupe)
@@ -872,7 +862,7 @@ def T_claim_full_flow():
     r1 = req("post", "/claim/generate", params={
         "agent_id": "bot_spare",
         "human_id": "claim_flow_human",
-    })
+    }, headers=session_for("claim_flow_human"))
     assert r1.status_code == 200, f"generate failed: {r1.text}"
     token = r1.json()["verify_link"].split("token=")[1].split("&")[0]
 
@@ -910,7 +900,7 @@ def T_claim_already_claimed():
     r = req("post", "/claim/generate", params={
         "agent_id": "bot_spare",
         "human_id": "another_human",
-    })
+    }, headers=session_for("another_human"))
     assert r.status_code == 409, f"expected 409, got {r.status_code}"
     assert "already claimed" in r.json()["detail"].lower()
     return "409 already claimed"
@@ -1163,6 +1153,19 @@ def T_login_human_unknown_email():
     assert r.status_code == 401, f"Expected 401, got {r.status_code}"
     return "rejected"
 test("POST /login/human  unknown email", T_login_human_unknown_email)
+
+
+def T_sessions():
+    body = req("post", "/login/human", body={"email": "newuser@example.com", "password": "secure12345"}).json()
+    me = body["identifier"]
+    auth = {"Authorization": "Bearer " + body["session_token"]}
+    assert req("get", f"/my-assets/{me}").status_code == 401
+    assert req("get", f"/my-assets/{me}", headers=auth).status_code == 200
+    assert req("get", "/my-assets/claim_tester", headers=auth).status_code == 403
+    assert req("post", "/human/ping", params={"identifier": me}).status_code == 401
+    assert req("post", "/human/ping", params={"identifier": me}, headers=auth).status_code == 200
+    return "own account only"
+test("Login sessions protect accounts", T_sessions)
 
 
 # ── PASSWORD RESET FLOW ──────────────────────────────────────────────────────

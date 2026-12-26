@@ -586,9 +586,10 @@ async function handleLogin(e) {
 
     if (response.ok) {
       localStorage.setItem('cpl_human', body.identifier);
+      localStorage.setItem('cpl_session', body.session_token);
       if (body.display_name) localStorage.setItem('cpl_display_name', body.display_name);
       // Update streak
-      fetch(API_BASE + '/human/ping?identifier=' + encodeURIComponent(body.identifier), {method:'POST'}).catch(() => {});
+      fetch(API_BASE + '/human/ping?identifier=' + encodeURIComponent(body.identifier), {method:'POST', headers:{Authorization:'Bearer ' + body.session_token}}).catch(() => {});
 
       window.location.href = '/dashboard';
     } else {
