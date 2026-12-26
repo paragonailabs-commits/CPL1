@@ -7,6 +7,7 @@ import time
 import random
 import secrets
 import hashlib
+import bcrypt
 import threading
 import numpy as np
 from contextlib import contextmanager, asynccontextmanager
@@ -376,8 +377,17 @@ def generate_magic_token() -> str:
 
 
 def _hash_password(password: str) -> str:
-    """Hash password with SHA-256. TODO: upgrade to bcrypt."""
-    return hashlib.sha256(password.encode()).hexdigest()
+    """Hash a password with bcrypt (which reads at most 72 bytes)."""
+    return bcrypt.hashpw(password.encode()[:72], bcrypt.gensalt()).decode()
+
+
+def _check_password(password: str, stored: Optional[str]) -> bool:
+    """Accept bcrypt hashes, plus old SHA-256 hashes until they are upgraded."""
+    if not stored:
+        return False
+    if stored.startswith("$2"):
+        return bcrypt.checkpw(password.encode()[:72], stored.encode())
+    return secrets.compare_digest(hashlib.sha256(password.encode()).hexdigest(), stored)
 
 
 # ---------------------------------------------------------------------------
@@ -3272,9 +3282,11 @@ def login_human(
     if not row:
         raise HTTPException(401, "Invalid email or password")
 
-    pw_hash = _hash_password(body.password)
-    if row["password_hash"] != pw_hash:
+    if not _check_password(body.password, row["password_hash"]):
         raise HTTPException(401, "Invalid email or password")
+    if not row["password_hash"].startswith("$2"):
+        db.execute("UPDATE humans SET password_hash=? WHERE identifier=?",
+                   (_hash_password(body.password), row["identifier"]))
 
     ts = datetime.now(timezone.utc).isoformat()
     db.execute("UPDATE humans SET last_seen=? WHERE identifier=?", (ts, row["identifier"]))
