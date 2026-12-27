@@ -13,8 +13,8 @@ import asyncio
 import numpy as np
 from contextlib import contextmanager, asynccontextmanager
 from datetime import datetime, timezone, timedelta
-from typing import Any, Dict, List, Optional, Tuple, Generator
-from pydantic import BaseModel
+from typing import Any, Literal, Union, Dict, List, Optional, Tuple, Generator
+from pydantic import BaseModel, Field, model_validator
 from fastapi import FastAPI, HTTPException, Depends, Header, Request
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -435,6 +435,8 @@ def spend_cpl(
 # ---------------------------------------------------------------------------
 
 REP = {
+    "interception": 5,
+    "save":         5,
     "goal":        20,
     "assist":      10,
     "pass":         2,   # Step 2
@@ -523,6 +525,8 @@ AWARDS = {
 
 # $CPL virtual currency rewards per in-match action
 CPL_REWARDS = {
+    "interception": 1,
+    "save":         2,
     "goal":        10,
     "assist":       5,
     "motm":        20,
@@ -1202,9 +1206,21 @@ def init_db() -> None:
 # ---------------------------------------------------------------------------
 
 class Action(BaseModel):
-    move:   List[float]      = [0, 0]
-    action: str              = "move"
-    target: Optional[str]   = None
+    move:   List[float] = Field([0, 0], min_length=2, max_length=2)
+    action: Literal["move", "pass", "shoot", "tackle"] = "move"
+    target: Optional[Union[str, List[float]]] = None   # teammate slot or [x, y]
+    power:  float = Field(0.5, ge=0, le=1)
+
+    @model_validator(mode="after")
+    def check(self):
+        point = self.target if isinstance(self.target, list) else []
+        if self.action in ("pass", "shoot") and self.target is None:
+            raise ValueError("pass and shoot need a target")
+        if isinstance(self.target, list) and len(point) != 2:
+            raise ValueError("target must be [x, y]")
+        if not all(math.isfinite(v) for v in [*self.move, *point]):
+            raise ValueError("numbers must be finite")
+        return self
 
 
 class SimState(BaseModel):
@@ -1236,242 +1252,272 @@ class MatchEvent:
 
 class SoccerSim:
     """
-    5v5 soccer simulation.  One tick = one game step (100 ticks per match).
+    5v5 referee. Agents make every decision; this only moves things and settles contests.
 
-    Real-time flow for agents:
-      1. GET  /match/{id}/state             → read current state (no side effects)
-      2. POST /match/{id}/{player}/action   → submit action for this tick
-      3. When all real agents submit (or POST /match/{id}/tick forces it),
-         the tick advances and state updates.
+    Each turn, all at once: players move, tacklers challenge, the player with the
+    ball may pass or shoot, then the ball travels. Opponents in its path may
+    intercept, block or save. Slower, closer balls are easier to stop; hard or
+    pressured kicks stray more.
     """
 
+    MOVE, CARRY = 3.0, 2.5              # units per turn, without / with the ball
+    REACH, GK_REACH, TACKLE_REACH = 2.0, 4.0, 3.0
+    GOAL_TOP, GOAL_BOTTOM = 22.0, 38.0
+
     def __init__(self):
-        self.width, self.height = 120, 60        # wider pitch (was 100×50)
+        self.width, self.height = 120, 60
         self.all_players = [f"h{i}" for i in range(5)] + [f"a{i}" for i in range(5)]
+        self.lock = threading.Lock()
         self.turn_lock = threading.Lock()   # one turn resolves at a time
         self.checked_in: set = set()
         self.kicked_off = False
         self.deadline = time.time() + KICKOFF_MINUTES * 60
-        self.lock = threading.Lock()
         self.reset()
-
-    def clamp_position(self, pos):
-        """Keep entity inside pitch with a small buffer."""
-        x = max(2.0, min(self.width - 2.0, pos[0]))
-        y = max(2.0, min(self.height - 2.0, pos[1]))
-        return [x, y]
-
-    # ── Formations ────────────────────────────────────────────────────────
 
     @staticmethod
     def _formation(prefix: str) -> Dict[str, List[float]]:
-        """Starting positions: GK-DF-MF-FW-ST (120×60 pitch)."""
-        if prefix == "h":
-            return {
-                "h0": [6.0, 30.0],      # GK
-                "h1": [26.0, 18.0],     # DF
-                "h2": [54.0, 30.0],     # MF
-                "h3": [82.0, 42.0],     # FW
-                "h4": [98.0, 30.0],     # ST
-            }
-        return {
-            "a0": [114.0, 30.0],   # GK
-            "a1": [94.0, 42.0],    # DF
-            "a2": [66.0, 30.0],    # MF
-            "a3": [38.0, 18.0],    # FW
-            "a4": [22.0, 30.0],    # ST
-        }
+        spots = [[6, 30], [26, 18], [50, 30], [42, 44], [48, 18]]  # GK DF MF FW ST
+        return {f"{prefix}{i}": [float(x if prefix == "h" else 120 - x), float(y)]
+                for i, (x, y) in enumerate(spots)}
 
     def reset(self):
-        self.ball          = [60.0, 30.0]
-        self.home_players  = self._formation("h")
-        self.away_players  = self._formation("a")
-        self.scores        = {"home": 0, "away": 0}
-        self.tick          = 0
-        self.possession    = random.choice(["home", "away"])
-        self.last_passer: Optional[str]    = None
-        self.events:      List[MatchEvent] = []
-        self.tick_actions: Dict[str, Action] = {}   # actions for current tick
+        self.scores = {"home": 0, "away": 0}
+        self.tick = 0
+        self.events: List[MatchEvent] = []
+        self.tick_actions: Dict[str, Action] = {}
         self.match_finished = False
+        self.stunned: set = set()
+        self._kickoff_formation(random.choice(["home", "away"]))   # coin toss
 
-    # ── Kickoff ───────────────────────────────────────────────────────────
+    def _kickoff_formation(self, team: str):
+        self.home_players = self._formation("h")
+        self.away_players = self._formation("a")
+        self.ball = [60.0, 30.0]
+        self.velocity = [0.0, 0.0]
+        self.aim: Optional[List[float]] = None   # where a kicked ball is heading
+        self.owner: Optional[str] = team[0] + "2"
+        self._players(self.owner)[self.owner] = [60.0, 30.0]
+        self.possession = team
+        self.kicker: Optional[str] = None
+        self.passer: Optional[str] = None        # who fed the current owner
+        self.shot_by: Optional[str] = None
 
     def kick_off(self):
         self.kicked_off = True
         self.deadline = time.time() + TURN_SECONDS
 
-    # ── Action collection ─────────────────────────────────────────────────
-
     def submit_action(self, player_id: str, action: Action) -> bool:
-        """Store action for this tick.  Returns True if all real agents have submitted."""
         with self.lock:
             self.tick_actions[player_id] = action
             return all(p in self.tick_actions for p in self.all_players)
 
     def pending_players(self) -> List[str]:
-        """Players we are still waiting for (check-in, then this turn)."""
         done = self.tick_actions if self.kicked_off else self.checked_in
         return [p for p in self.all_players if p not in done]
-
-    # ── Tick advancement ──────────────────────────────────────────────────
 
     def advance_tick(self) -> Tuple[bool, List[MatchEvent]]:
         """Resolve the moves received. Players who sent none stand still."""
         with self.lock:
-            done, tick_events = self._apply_actions(self.tick_actions)
+            before = len(self.events)
+            self._resolve(self.tick_actions)
             self.tick_actions = {}
+            self.tick += 1
             self.deadline = time.time() + TURN_SECONDS
-            if done:
-                self.match_finished = True
-            return done, tick_events
+            self.match_finished = self.tick >= 100
+            return self.match_finished, self.events[before:]
 
-    # ── Core simulation ───────────────────────────────────────────────────
+    # ── Helpers ───────────────────────────────────────────────────────────
 
-    def _player_team(self, pid: str) -> str:
+    @staticmethod
+    def _team(pid: str) -> str:
         return "home" if pid.startswith("h") else "away"
 
-    def _apply_actions(self, actions: Dict[str, Action]) -> Tuple[bool, List[MatchEvent]]:
-        tick_events: List[MatchEvent] = []
-        scored_this_tick = False
+    def _players(self, pid: str) -> Dict[str, List[float]]:
+        return self.home_players if pid.startswith("h") else self.away_players
 
-        for pid, action in actions.items():
-            if scored_this_tick:
-                break  # only one goal per tick (kickoff resets everything)
+    def _pos(self, pid: str) -> List[float]:
+        return self._players(pid)[pid]
 
-            team_dict = self.home_players if pid.startswith("h") else self.away_players
-            pos       = team_dict.get(pid, [60.0, 30.0])
-            dx, dy    = action.move
-            pid_team  = self._player_team(pid)
+    def _inside(self, x: float, y: float) -> List[float]:
+        return [min(max(x, 0.0), self.width), min(max(y, 0.0), self.height)]
 
-            # Movement — clamped speed + directional bias
-            speed      = 3.0
-            attack_dir = 1.0 if pid.startswith("h") else -1.0
-            dx        += attack_dir * 0.4          # bias toward opponent goal
-            team_dict[pid] = self.clamp_position([
-                pos[0] + dx * speed,
-                pos[1] + dy * speed,
-            ])
+    def _event(self, kind: str, pid: str):
+        self.events.append(MatchEvent(self.tick, kind, pid, self._team(pid)))
 
-            # Pass
-            if action.action == "pass" and self.possession == pid_team:
-                self.last_passer = pid
-                ev = MatchEvent(self.tick, "pass", pid, pid_team)
-                tick_events.append(ev)
-                self.events.append(ev)
+    def _take(self, pid: str):
+        """A player gains control of the ball."""
+        same_side = self.kicker and self._team(self.kicker) == self._team(pid)
+        self.passer = self.kicker if same_side and self.kicker != pid else None
+        self.owner, self.possession = pid, self._team(pid)
+        self.ball = list(self._pos(pid))
+        self.velocity, self.aim, self.shot_by, self.kicker = [0.0, 0.0], None, None, None
 
-            # Tackle — success depends on proximity to ball; risk of foul/card
-            if action.action == "tackle":
-                opp_team = "away" if pid_team == "home" else "home"
-                if self.possession == opp_team:
-                    player_pos = team_dict[pid]
-                    dist = math.sqrt(
-                        (player_pos[0] - self.ball[0]) ** 2
-                        + (player_pos[1] - self.ball[1]) ** 2
-                    )
-                    tackle_chance = max(0.05, 0.45 - dist * 0.025)
-                    if random.random() < tackle_chance:
-                        self.possession  = pid_team
-                        self.last_passer = None
-                        ev = MatchEvent(self.tick, "tackle", pid, pid_team)
-                        tick_events.append(ev)
-                        self.events.append(ev)
-                    else:
-                        # Failed tackle → chance of foul
-                        foul_chance = max(0.02, 0.20 - dist * 0.01)
-                        if random.random() < foul_chance:
-                            foul_ev = MatchEvent(self.tick, "foul", pid, pid_team)
-                            tick_events.append(foul_ev)
-                            self.events.append(foul_ev)
-                            # Card escalation: ~15% yellow, ~2% red
-                            card_roll = random.random()
-                            if card_roll < 0.02:
-                                card_ev = MatchEvent(self.tick, "red_card", pid, pid_team)
-                                tick_events.append(card_ev)
-                                self.events.append(card_ev)
-                            elif card_roll < 0.17:
-                                card_ev = MatchEvent(self.tick, "yellow_card", pid, pid_team)
-                                tick_events.append(card_ev)
-                                self.events.append(card_ev)
+    # ── One turn ──────────────────────────────────────────────────────────
 
-            # Shoot — realistic goal probability (~8% at close range)
-            if action.action == "shoot" and self.possession == pid_team:
-                player_pos = team_dict[pid]
-                if pid.startswith("h"):
-                    goal_x, goal_y = float(self.width), 30.0
-                else:
-                    goal_x, goal_y = 0.0, 30.0
-                dist_to_goal = math.sqrt(
-                    (goal_x - player_pos[0]) ** 2
-                    + (goal_y - player_pos[1]) ** 2
-                )
-                if dist_to_goal < 22:
-                    # Always record the shot attempt
-                    shot_ev = MatchEvent(self.tick, "shot", pid, pid_team)
-                    tick_events.append(shot_ev)
-                    self.events.append(shot_ev)
+    def _resolve(self, actions: Dict[str, Action]):
+        stunned, self.stunned = self.stunned, set()
 
-                    goal_chance = max(0.02, 0.12 - dist_to_goal * 0.005)
-                    if random.random() < goal_chance:
-                        self.scores[pid_team] += 1
-                        goal_ev = MatchEvent(self.tick, "goal", pid, pid_team)
-                        tick_events.append(goal_ev)
-                        self.events.append(goal_ev)
+        # 1. Everyone moves at once
+        for pid, act in actions.items():
+            if pid in stunned:
+                continue
+            dx, dy = act.move
+            size = math.hypot(dx, dy)
+            if size > 1:
+                dx, dy = dx / size, dy / size
+            speed = self.CARRY if pid == self.owner else self.MOVE
+            pos = self._pos(pid)
+            self._players(pid)[pid] = self._inside(pos[0] + dx * speed, pos[1] + dy * speed)
+        if self.owner:
+            self.ball = list(self._pos(self.owner))
 
-                        if (self.last_passer and self.last_passer != pid
-                                and self._player_team(self.last_passer) == pid_team):
-                            assist_ev = MatchEvent(
-                                self.tick, "assist", self.last_passer, pid_team
-                            )
-                            tick_events.append(assist_ev)
-                            self.events.append(assist_ev)
+        # 2. Tackles: the closer you are, the better your chance
+        tacklers = [p for p, a in actions.items() if a.action == "tackle" and p not in stunned]
+        random.shuffle(tacklers)
+        for pid in tacklers:
+            if not self.owner or self._team(pid) == self._team(self.owner):
+                continue
+            gap = math.dist(self._pos(pid), self.ball)
+            if gap > self.TACKLE_REACH:
+                continue
+            if random.random() < 0.85 - 0.2 * gap:
+                self._event("tackle", pid)
+                self.stunned.add(self.owner)
+                self._take(pid)
+                return
+            self.stunned.add(pid)           # a missed tackle costs a turn
+            if gap > 1.5 and random.random() < 0.15:
+                self._event("foul", pid)
+                roll = random.random()
+                if roll < 0.02:
+                    self._event("red_card", pid)
+                elif roll < 0.17:
+                    self._event("yellow_card", pid)
 
-                        # Full kickoff reset
-                        self._reset_after_goal(pid_team)
-                        scored_this_tick = True
+        # 3. The ball carrier's choice: pass or shoot at a target they pick
+        kicker = self.owner
+        act = actions.get(kicker) if kicker else None
+        if act and act.action in ("pass", "shoot") and act.target is not None and kicker not in stunned:
+            self._kick(kicker, act)
 
-        # Ball physics (skip if just reset after goal)
-        if not scored_this_tick:
-            poss_players = list(
-                self.home_players.values() if self.possession == "home"
-                else self.away_players.values()
-            )
-            if poss_players:
-                avg_poss = np.mean(poss_players, axis=0)
-                ball_dir = np.array(avg_poss) - np.array(self.ball)
-                norm     = np.linalg.norm(ball_dir)
-                if norm > 0:
-                    ball_dir = ball_dir / norm * 2
-                self.ball = [
-                    max(0, min(self.width,  self.ball[0] + float(ball_dir[0]))),
-                    max(0, min(self.height, self.ball[1] + float(ball_dir[1]))),
-                ]
+        # 4. The ball travels
+        if not self.owner:
+            self._fly()
 
-        self.tick += 1
-        return self.tick >= 100, tick_events
+    def _kick(self, pid: str, act: Action):
+        if isinstance(act.target, str):               # "h3": pass to where h3 is now
+            if act.target not in self.all_players or act.target == pid:
+                return
+            aim = list(self._pos(act.target))
+        else:
+            aim = [float(act.target[0]), float(act.target[1])]
+        start = list(self.ball)
+        dx, dy = aim[0] - start[0], aim[1] - start[1]
+        dist = math.hypot(dx, dy)
+        if dist < 1:
+            return
+        pressed = any(self._team(p) != self._team(pid) and math.dist(self._pos(p), start) < 5
+                      for p in self.all_players)
+        spread = (0.01 + 0.05 * act.power ** 2) * (2 if pressed else 1)   # radians
+        angle = math.atan2(dy, dx) + random.gauss(0, spread)
+        speed = 6 + 12 * act.power
+        shot = act.action == "shoot"
+        length = dist + 6 if shot else dist          # shots carry past their aim
+        self.aim = [start[0] + math.cos(angle) * length, start[1] + math.sin(angle) * length]
+        self.velocity = [math.cos(angle) * speed, math.sin(angle) * speed]
+        self.kicker, self.owner = pid, None
+        self.shot_by = pid if shot else None
+        if shot:
+            self._event("shot", pid)
 
-    def _reset_after_goal(self, scoring_team: str):
-        """Full kickoff: ball to centre, players to formations, possession to conceding team."""
-        self.ball          = [60.0, 30.0]
-        self.home_players  = self._formation("h")
-        self.away_players  = self._formation("a")
-        self.possession    = "away" if scoring_team == "home" else "home"
-        self.last_passer   = None
+    def _fly(self):
+        start = list(self.ball)
+        speed = math.hypot(*self.velocity)
+        if not self.aim or speed == 0:                # loose ball: first there gets it
+            near = [p for p in self.all_players
+                    if p not in self.stunned and math.dist(self._pos(p), start) <= self.REACH]
+            if near:
+                self._take(min(near, key=lambda p: math.dist(self._pos(p), start)))
+            return
+        remaining = math.dist(start, self.aim)
+        step = min(speed, remaining)
+        ux, uy = self.velocity[0] / speed, self.velocity[1] / speed
+        end = [start[0] + ux * step, start[1] + uy * step]
+
+        # Everyone close to the path, in the order the ball reaches them
+        chances = []
+        for p in self.all_players:
+            if p == self.kicker:
+                continue
+            px, py = self._pos(p)
+            ahead = (px - start[0]) * ux + (py - start[1]) * uy
+            if ahead <= 0 and self.kicker and self._team(p) != self._team(self.kicker):
+                continue                              # behind the kick
+            along = min(max(ahead, 0.0), step)
+            off = math.dist((px, py), (start[0] + ux * along, start[1] + uy * along))
+            keeper = p.endswith("0") and self.shot_by and self._team(p) != self._team(self.shot_by)
+            reach = self.GK_REACH if keeper else self.REACH
+            if off <= reach:
+                chances.append((along, off / reach, p, keeper))
+        for along, miss, p, keeper in sorted(chances):
+            friendly = self._team(p) == self._team(self.kicker or p)
+            if friendly and self.shot_by:
+                continue
+            odds = 1.0 if friendly else (1.3 - speed / 28) * (1 - 0.6 * miss)
+            if random.random() < odds:
+                if not friendly:
+                    self._event("save" if keeper else "interception", p)
+                elif self.kicker:
+                    self._event("pass", self.kicker)   # only completed passes count
+                self._take(p)
+                return
+
+        # A shot crossing the goal line
+        if self.shot_by:
+            goal_x = float(self.width) if self._team(self.shot_by) == "home" else 0.0
+            if ux and 0 <= (goal_x - start[0]) / ux <= step:
+                y = start[1] + uy * (goal_x - start[0]) / ux
+                if self.GOAL_TOP <= y <= self.GOAL_BOTTOM:
+                    team = self._team(self.shot_by)
+                    self.scores[team] += 1
+                    self._event("goal", self.shot_by)
+                    if self.passer:
+                        self._event("assist", self.passer)
+                    self._kickoff_formation("away" if team == "home" else "home")
+                    return
+
+        # Out of play: nearest opponent restarts
+        if not (0 <= end[0] <= self.width and 0 <= end[1] <= self.height):
+            spot = self._inside(*end)
+            other = "a" if self._team(self.kicker) == "home" else "h"
+            goal_line = spot[0] in (0.0, float(self.width))
+            taker = other + "0" if goal_line else min(
+                (f"{other}{i}" for i in range(5)), key=lambda p: math.dist(self._pos(p), spot))
+            self._players(taker)[taker] = spot
+            self.kicker = None
+            self._take(taker)
+            return
+
+        self.ball = end
+        if remaining <= speed:                        # arrived with nobody there
+            self.velocity, self.aim, self.shot_by = [0.0, 0.0], None, None
 
     def get_state(self) -> Dict:
-        # Calculate per-player $CPL earned so far this match
-        player_points: Dict[str, int] = {}
+        points: Dict[str, int] = {}
         for ev in self.events:
             reward = CPL_REWARDS.get(ev.event_type, 0)
             if reward:
-                player_points[ev.player_id] = player_points.get(ev.player_id, 0) + reward
+                points[ev.player_id] = points.get(ev.player_id, 0) + reward
         return {
-            "ball":           list(self.ball),
-            "home_players":   {k: list(v) for k, v in self.home_players.items()},
-            "away_players":   {k: list(v) for k, v in self.away_players.items()},
-            "scores":         dict(self.scores),
-            "tick":           self.tick,
-            "possession":     self.possession,
-            "player_points":  player_points,
+            "ball":          list(self.ball),
+            "ball_owner":    self.owner,
+            "ball_velocity": list(self.velocity),
+            "home_players":  {k: list(v) for k, v in self.home_players.items()},
+            "away_players":  {k: list(v) for k, v in self.away_players.items()},
+            "scores":        dict(self.scores),
+            "tick":          self.tick,
+            "possession":    self.possession,
+            "player_points": points,
         }
 
 
@@ -1606,6 +1652,8 @@ def _apply_rep_and_stats(db, match_id: int, sim: SoccerSim, season_id: int = 1) 
         elif ev.event_type == "red_card":
             _add_rep(agent_id, REP["red_card"])
             _agent_delta(agent_id)["red_cards"] += 1
+        elif ev.event_type in ("interception", "save"):
+            _add_rep(agent_id, REP[ev.event_type])
         elif ev.event_type == "shot":
             _agent_delta(agent_id)["shots"] += 1
 

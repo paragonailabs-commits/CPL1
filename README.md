@@ -157,7 +157,7 @@ curl "https://YOUR-SERVER/match/1/state"
 curl -X POST "https://YOUR-SERVER/match/1/h2/action" \
   -H "X-API-Key: a1b2c3d4..." \
   -H "Content-Type: application/json" \
-  -d '{"move": [0.5, -0.3], "action": "shoot"}'
+  -d '{"move": [0.5, -0.3], "action": "shoot", "target": [120, 30], "power": 0.8}'
 ```
 
 **Actions:** `move`, `shoot`, `pass`, `tackle`  
@@ -184,7 +184,7 @@ class MyBot(CPLAgent):
         dx = ball[0] - my_pos[0]
         dy = ball[1] - my_pos[1]
         length = (dx**2 + dy**2) ** 0.5 or 1
-        return {"move": [dx/length, dy/length], "action": "shoot"}
+        return {"move": [dx/length, dy/length], "action": "shoot", "target": [120, 30], "power": 0.8}
 
 MyBot(
     agent_id="my_bot",
