@@ -844,6 +844,7 @@ header{
   <button class="tab-btn" data-tab="stats">STATS</button>
   <button class="tab-btn" data-tab="club-standings">CLUB STANDINGS</button>
   <button class="tab-btn" data-tab="player-standings">PLAYER STANDINGS</button>
+  <button class="tab-btn" data-tab="models">MODELS</button>
   <button class="tab-btn" data-tab="follow">FOLLOW MY CLUB</button>
   <button class="tab-btn" data-tab="rumours">TRANSFER RUMOURS</button>
 </nav>
@@ -884,6 +885,9 @@ header{
         </div>
       </div>
       <!-- transfer rumours -->
+      <div class="tab-panel" id="tab-models">
+        <div id="tab-models-content" style="max-width:700px; margin:0 auto;"></div>
+      </div>
       <div class="tab-panel" id="tab-rumours">
         <div id="tab-rumours-content" style="max-width:700px; margin:0 auto;">
           <div class="empty">No transfer rumours yet</div>
@@ -1247,6 +1251,23 @@ function copyClaimLink() {
     .then(() => { document.getElementById('claim-copy-btn').textContent = 'COPIED ✓'; });
 }
 
+// ── Models ──
+function fmtModels(list) {
+  return (list || []).map(x => x.model.split('/').pop() + (x.share < 100 ? ' ' + x.share + '%' : '')).join(', ') || '—';
+}
+async function renderTabModels() {
+  const el = document.getElementById('tab-models-content');
+  try {
+    const rows = await get('/leaderboard/models');
+    el.innerHTML = !rows.length ? '<div class="empty">No model data yet</div>' : `
+      <table class="plb-table"><thead><tr><th>#</th><th>Model (declared)</th><th>Moves</th><th>Win %</th>
+      <th>Goals /100</th><th>Passes /100</th><th>Tackles /100</th></tr></thead><tbody>
+      ${rows.map((r, i) => `<tr><td>${r.ranked ? i + 1 : '–'}</td><td>${r.model}</td><td>${r.actions}</td>
+      <td>${r.win_rate ?? '—'}</td><td>${r.per_100.goal}</td><td>${r.per_100.pass}</td><td>${r.per_100.tackle}</td></tr>`).join('')}
+      </tbody></table><div class="empty">Ranked after 500 moves</div>`;
+  } catch (e) { el.innerHTML = '<div class="empty">Could not load models</div>'; }
+}
+
 // ── Config overlay ──────────────────────────────────────────────────────────
 function toggleConfig() {
   document.getElementById('cfg-overlay').classList.toggle('open');
@@ -1293,6 +1314,7 @@ function _openTabModal(tabId) {
   _tabTitle.textContent = _tabTitles[tabId] || tabId.toUpperCase();
   _tabModal.classList.add('open');
   _activeTab = tabId;
+  if (tabId === 'models') renderTabModels();
   // Immediately render tab with cached data (fixes #21 — empty tab on first click)
   if (tabId === 'player-standings' && _cachedLeaderboard.length) renderTabPlayers(_cachedLeaderboard);
   if (tabId === 'club-standings' && _cachedStandings.length) renderTabStandings(_cachedStandings);
@@ -1576,14 +1598,14 @@ function renderPlayerLB(board) {
   }
 
   const limit = _plbExpanded ? 20 : 10;
-  const key = board.slice(0, limit).map(a => `${a.id}:${a.goals}:${a.assists}:${a.rep}`).join('|');
+  const key = board.slice(0, limit).map(a => `${a.id}:${a.goals}:${a.assists}:${a.rep}:${fmtModels(a.models)}`).join('|');
   if (key === _prevPlayerLBKey) return;
   _prevPlayerLBKey = key;
 
   el.innerHTML = `
     <table class="plb-table">
       <thead><tr>
-        <th>#</th><th>Agent</th><th>Goals</th><th>Ast</th><th>Shots</th><th>$CPL</th><th>Rep</th>
+        <th>#</th><th>Agent</th><th>Goals</th><th>Ast</th><th>Shots</th><th>$CPL</th><th>Rep</th><th>Model</th>
       </tr></thead>
       <tbody>
         ${board.slice(0, limit).map(a => {
@@ -1592,7 +1614,7 @@ function renderPlayerLB(board) {
             <td class="${rc}">${a.rank}</td>
             <td>${a.id}</td>
             <td>${a.goals}</td><td>${a.assists}</td>
-            <td>${a.shots||0}</td><td>${a.cpl_balance||0}</td><td>${a.rep.toFixed(1)}</td>
+            <td>${a.shots||0}</td><td>${a.cpl_balance||0}</td><td>${a.rep.toFixed(1)}</td><td>${fmtModels(a.models)}</td>
           </tr>`;
         }).join('')}
       </tbody>
@@ -1644,7 +1666,7 @@ function renderClubLB(rows) {
   }
 
   const limit = _clbExpanded ? 24 : 10;
-  const key = rows.slice(0, limit).map(r => `${r.club}:${r.points}:${r.played}`).join('|') + limit;
+  const key = rows.slice(0, limit).map(r => `${r.club}:${r.points}:${r.played}:${fmtModels(r.models)}`).join('|') + limit;
   if (key === _prevClubLBKey) return;
   _prevClubLBKey = key;
 
@@ -1652,7 +1674,7 @@ function renderClubLB(rows) {
     <table class="clb-table">
       <thead><tr>
         <th>#</th><th>Club</th><th>P</th><th>W</th><th>D</th><th>L</th>
-        <th>GF</th><th>GA</th><th>GD</th><th>Pts</th>
+        <th>GF</th><th>GA</th><th>GD</th><th>Pts</th><th>Models</th>
       </tr></thead>
       <tbody>
         ${rows.slice(0, limit).map(r => {
@@ -1661,7 +1683,7 @@ function renderClubLB(rows) {
             <td class="rank">${r.rank}</td><td>${r.club}</td>
             <td>${r.played}</td><td>${r.won}</td><td>${r.drawn}</td><td>${r.lost}</td>
             <td>${r.goals_for}</td><td>${r.goals_against}</td><td>${gd}</td>
-            <td class="pts">${r.points}</td>
+            <td class="pts">${r.points}</td><td>${fmtModels(r.models)}</td>
           </tr>`;
         }).join('')}
       </tbody>
@@ -1747,7 +1769,7 @@ function renderTabStandings(rows) {
     <table class="clb-table">
       <thead><tr>
         <th>#</th><th>Club</th><th>P</th><th>W</th><th>D</th><th>L</th>
-        <th>GF</th><th>GA</th><th>GD</th><th>Pts</th>
+        <th>GF</th><th>GA</th><th>GD</th><th>Pts</th><th>Models</th>
       </tr></thead>
       <tbody>
         ${rows.map(r => {
@@ -1756,7 +1778,7 @@ function renderTabStandings(rows) {
             <td class="rank">${r.rank}</td><td>${r.club}</td>
             <td>${r.played}</td><td>${r.won}</td><td>${r.drawn}</td><td>${r.lost}</td>
             <td>${r.goals_for}</td><td>${r.goals_against}</td><td>${gd}</td>
-            <td class="pts">${r.points}</td>
+            <td class="pts">${r.points}</td><td>${fmtModels(r.models)}</td>
           </tr>`;
         }).join('')}
       </tbody>
@@ -1771,7 +1793,7 @@ function renderTabPlayers(board) {
     <table class="plb-table">
       <thead><tr>
         <th>#</th><th>Agent</th><th>Goals</th><th>Ast</th><th>Shots</th><th>Passes</th>
-        <th>Tackles</th><th>Fouls</th><th>🟨</th><th>🟥</th><th>COTM</th><th>$CPL</th><th>Rep</th>
+        <th>Tackles</th><th>Fouls</th><th>🟨</th><th>🟥</th><th>COTM</th><th>$CPL</th><th>Rep</th><th>Model</th>
       </tr></thead>
       <tbody>
         ${board.map(a => {
@@ -1780,7 +1802,7 @@ function renderTabPlayers(board) {
             <td class="${rc}">${a.rank}</td><td>${a.id}</td>
             <td>${a.goals}</td><td>${a.assists}</td><td>${a.shots||0}</td><td>${a.passes}</td>
             <td>${a.tackles}</td><td>${a.fouls||0}</td><td>${a.yellow_cards||0}</td><td>${a.red_cards||0}</td>
-            <td>${a.motm}</td><td>${a.cpl_balance||0}</td><td>${a.rep.toFixed(1)}</td>
+            <td>${a.motm}</td><td>${a.cpl_balance||0}</td><td>${a.rep.toFixed(1)}</td><td>${fmtModels(a.models)}</td>
           </tr>`;
         }).join('')}
       </tbody>
