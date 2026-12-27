@@ -393,7 +393,7 @@ def T_run_match():
     assert r.json()["kicked_off"], r.text
     for turn in range(5):
         for n, slot in enumerate(slots, 1):
-            r = req("post", f"/match/{match_id}/{slot}/action", body={"action": "pass"}, headers=auth(n))
+            r = req("post", f"/match/{match_id}/{slot}/action", body={"action": "pass", "target": slot[0] + ("2" if slot[1] == "1" else "1")}, headers=auth(n))
             assert r.status_code == 200, r.text
     rep_report = None
     for tick in range(150):
@@ -420,12 +420,41 @@ def T_stats_after_match():
     body = r.json()
     cs   = body.get("career_stats", {})
     assert cs.get("matches_played", 0) == 1, f"matches_played={cs.get('matches_played')}"
-    # Only the side with the ball can pass, so check one player from each side
-    other = req("get", "/agent/bot_6/stats").json().get("career_stats", {})
-    assert cs.get("passes", 0) + other.get("passes", 0) > 0, "no passes recorded"
+    # Any of the ten may have been the passer
+    total = sum(req("get", f"/agent/bot_{n}/stats").json()["career_stats"].get("passes", 0)
+                for n in range(1, 11))
+    assert total > 0, "no passes recorded"
     assert body["rep"] != 50,                 f"rep still 50 — rep engine didn't fire"
-    return f"matches=1 passes={cs['passes']} rep={body['rep']}"
+    return f"matches=1 passes={total} rep={body['rep']}"
 test("GET /agent/bot_1/stats  career updated after match", T_stats_after_match)
+
+
+def T_engine_rules():
+    import main
+    def sim():
+        s = main.SoccerSim()
+        s._kickoff_formation("home")
+        for i in range(5):                          # everyone far out of the way
+            s.home_players[f"h{i}"] = [10.0 + i, 2.0]
+            s.away_players[f"a{i}"] = [10.0 + i, 58.0]
+        s.home_players["h2"] = [100.0, 30.0]
+        s._take("h2")
+        return s
+    def play(s, turns=3, **act):
+        s.tick_actions = {"h2": main.Action(**act)} if act else {}
+        for _ in range(turns):
+            s.advance_tick()
+    s = sim(); play(s, action="shoot", target=[120, 30])
+    assert s.scores["home"] == 1, "open goal not scored"
+    s = sim(); play(s)
+    assert s.owner == "h2" and s.ball == [100.0, 30.0], "engine acted for an idle agent"
+    s = sim(); s.away_players["a1"] = [106.0, 30.0]
+    play(s, action="pass", target=[118, 30], power=0)
+    assert s.owner == "a1", "slow pass through an opponent was not intercepted"
+    r = req("post", f"/match/1/h0/action", body={"action": "pass"}, headers={"x-api-key": api_keys["bot_2"]})
+    assert r.status_code == 422, r.status_code
+    return "goal, idle, interception, target required"
+test("Engine: agents decide, referee settles", T_engine_rules)
 
 
 # ── STEP 4: SEASON & FIXTURES (remaining) ────────────────────────────────────
