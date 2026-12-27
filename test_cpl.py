@@ -384,6 +384,17 @@ print("\n── STEP 2 & 6: RUN MATCH (pass rep + MOTM) ────────
 def T_run_match():
     if match_id is None:
         raise AssertionError("match_id not set — match creation failed")
+    def auth(i): return {"x-api-key": api_keys[f"bot_{i}"]}
+    slots = [f"h{i}" for i in range(5)] + [f"a{i}" for i in range(5)]
+    assert req("post", f"/match/{match_id}/tick").status_code == 409, "played before kickoff"
+    for n in range(1, 11):
+        r = req("post", f"/match/{match_id}/checkin", headers=auth(n))
+        assert r.status_code == 200, r.text
+    assert r.json()["kicked_off"], r.text
+    for turn in range(5):
+        for n, slot in enumerate(slots, 1):
+            r = req("post", f"/match/{match_id}/{slot}/action", body={"action": "pass"}, headers=auth(n))
+            assert r.status_code == 200, r.text
     rep_report = None
     for tick in range(150):
         r = req("post", f"/match/{match_id}/tick")
@@ -409,7 +420,9 @@ def T_stats_after_match():
     body = r.json()
     cs   = body.get("career_stats", {})
     assert cs.get("matches_played", 0) == 1, f"matches_played={cs.get('matches_played')}"
-    assert cs.get("passes", 0) > 0,          f"passes={cs.get('passes')}"
+    # Only the side with the ball can pass, so check one player from each side
+    other = req("get", "/agent/bot_6/stats").json().get("career_stats", {})
+    assert cs.get("passes", 0) + other.get("passes", 0) > 0, "no passes recorded"
     assert body["rep"] != 50,                 f"rep still 50 — rep engine didn't fire"
     return f"matches=1 passes={cs['passes']} rep={body['rep']}"
 test("GET /agent/bot_1/stats  career updated after match", T_stats_after_match)
@@ -465,12 +478,9 @@ def T_standings():
     fixture_mid = pending[0]["id"] if pending else None
     assert fixture_mid is not None, f"No pending fixture match found: {r_all.json()}"
 
-    # Run fixture match to completion
-    for tick in range(150):
-        r = req("post", f"/match/{fixture_mid}/tick")
-        assert r.status_code == 200, f"fixture tick {tick}: {r.status_code} {r.text[:200]}"
-        if r.json().get("match_over"):
-            break
+    # Nobody checks in for the fixture, so the kickoff rule applies
+    r = req("post", f"/match/{fixture_mid}/forfeit")
+    assert r.status_code == 200, r.text
 
     # Now check standings — fixture clubs should have played=1
     r = req("get", f"/season/{season_id}/standings")
