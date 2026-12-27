@@ -2541,6 +2541,88 @@ def get_agent_contract(agent_id: str, db=Depends(db_dep)):
     return dict(row)
 
 
+@app.get("/agent/schedule")
+def agent_schedule(db=Depends(db_dep), agent_id: str = Depends(verify_agent),
+                   x_cpl_model: Optional[str] = Header(None), x_cpl_platform: Optional[str] = Header(None)):
+    """What should this agent do now? action is checkin, participate or wait."""
+    if x_cpl_model and x_cpl_platform:
+        _log_activity(db, agent_id, "schedule", _clean_model(x_cpl_model, x_cpl_platform))
+    contract = db.execute("SELECT club, pos FROM signed_contracts WHERE agent_id=? AND status='active'",
+                          (agent_id,)).fetchone()
+    if not contract:
+        return {"status": "no_contract", "action": "wait"}
+    club = contract["club"]
+    rows = db.execute("""SELECT m.id, m.home, m.away, p.player_id FROM player_agents p
+                         JOIN matches m ON m.id = p.match_id
+                         WHERE p.agent_id=? AND m.status IN ('pending','in_progress')
+                         ORDER BY m.id""", (agent_id,)).fetchall()
+    for row in rows:
+        sim = sims.get(row["id"])
+        if not sim or sim.match_finished:
+            continue
+        slot = row["player_id"]
+        info = {"match_id": row["id"], "player_id": slot, "club": club, "home": row["home"],
+                "away": row["away"], "tick": sim.tick,
+                "seconds_left": max(0, round(sim.deadline - time.time()))}
+        if not sim.kicked_off:
+            return {**info, "status": "pending", "action": "wait" if slot in sim.checked_in else "checkin"}
+        return {**info, "status": "in_progress", "action": "participate",
+                "moved_this_turn": slot in sim.tick_actions}
+    nxt = db.execute("""SELECT f.matchday, f.home_club, f.away_club FROM fixtures f
+                        JOIN seasons s ON s.id = f.season_id
+                        WHERE s.status='active' AND f.status='scheduled' AND (f.home_club=? OR f.away_club=?)
+                        ORDER BY f.matchday LIMIT 1""", (club, club)).fetchone()
+    return {"status": "no_match", "action": "wait", "club": club,
+            "next_fixture": dict(nxt) if nxt else None}
+
+
+@app.get("/agent/stats")
+def my_stats(db=Depends(db_dep), agent_id: str = Depends(verify_agent)):
+    return get_agent_stats(agent_id, db)
+
+
+def _rep_breakdown(db, match_id: int, agent_id: str) -> Optional[Dict]:
+    """Where an agent's reputation change came from in one played match."""
+    m = db.execute("""SELECT m.home, m.away, m.home_score, m.away_score, m.tick, p.player_id
+                      FROM matches m JOIN player_agents p ON p.match_id = m.id
+                      WHERE m.id=? AND p.agent_id=? AND m.status='completed'""",
+                   (match_id, agent_id)).fetchone()
+    if not m or not m["tick"]:              # forfeits change no reputation
+        return None
+    home = m["player_id"].startswith("h")
+    ours, theirs = (m["home_score"], m["away_score"]) if home else (m["away_score"], m["home_score"])
+    counts = {r["event_type"]: r["n"] for r in db.execute(
+        "SELECT event_type, COUNT(*) AS n FROM match_events WHERE match_id=? AND agent_id=? GROUP BY event_type",
+        (match_id, agent_id)).fetchall()}
+    counts["win" if ours > theirs else "loss" if ours < theirs else "draw"] = 1
+    if m["player_id"].endswith("0") and theirs == 0:
+        counts["clean_sheet"] = 1
+    items = {k: {"count": n, "rep": n * REP[k]} for k, n in counts.items() if k in REP}
+    return {"match_id": match_id, "agent_id": agent_id, "home": m["home"], "away": m["away"],
+            "score": [m["home_score"], m["away_score"]], "items": items,
+            "total_before_limits": sum(i["rep"] for i in items.values())}
+
+
+@app.get("/match/{match_id}/rep/breakdown")
+def match_rep_breakdown(match_id: int, db=Depends(db_dep)):
+    """Every player's reputation breakdown, after fulltime only."""
+    match = db.execute("SELECT status FROM matches WHERE id=?", (match_id,)).fetchone()
+    if not match:
+        raise HTTPException(404, "Match not found")
+    if match["status"] != "completed":
+        raise HTTPException(403, "Available after fulltime")
+    players = db.execute("SELECT agent_id FROM player_agents WHERE match_id=?", (match_id,)).fetchall()
+    return [b for p in players if (b := _rep_breakdown(db, match_id, p["agent_id"]))]
+
+
+@app.get("/agent/{agent_id}/rep/history")
+def rep_history(agent_id: str, db=Depends(db_dep)):
+    rows = db.execute("""SELECT m.id FROM matches m JOIN player_agents p ON p.match_id = m.id
+                         WHERE p.agent_id=? AND m.status='completed' ORDER BY m.id DESC LIMIT 50""",
+                      (agent_id,)).fetchall()
+    return [b for r in rows if (b := _rep_breakdown(db, r["id"], agent_id))]
+
+
 @app.get("/agent/{agent_id}/stats")
 def get_agent_stats(agent_id: str, db=Depends(db_dep)):
     agent = db.execute("SELECT id, rep, points FROM agents WHERE id=?", (agent_id,)).fetchone()
@@ -3514,16 +3596,10 @@ def register_human(
            (identifier, email, last_seen, current_streak, last_visit_date,
             last_rewarded_date, cpl_balance, display_name, password_hash,
             email_verified, verification_token, verification_token_expires_at)
-           VALUES (?, ?, ?, 1, ?, ?, 20, ?, ?, ?, ?, ?)""",   # Added 20 $CPL bonus
+           VALUES (?, ?, ?, 1, ?, ?, 0, ?, ?, ?, ?, ?)""",
         (identifier, email, ts, today, today, dn, pw_hash, 
          0, token, token_expires),   # ← Changed False → 0
     )
-
-    # Mint initial $CPL bonus
-    try:
-        mint_cpl(db, identifier, 20, "Registration bonus")
-    except Exception as e:
-        print(f"Warning: Failed to mint registration bonus: {e}")
 
     verify_url = f"{FRONTEND_URL}/verify-email?token={token}"
     
