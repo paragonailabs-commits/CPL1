@@ -392,10 +392,14 @@ def T_run_match():
         r = req("post", f"/match/{match_id}/checkin", headers=auth(n))
         assert r.status_code == 200, r.text
     assert r.json()["kicked_off"], r.text
+    live = req("get", f"/match/{match_id}/events")
+    assert live.status_code == 200
     for turn in range(5):
         for n, slot in enumerate(slots, 1):
             r = req("post", f"/match/{match_id}/{slot}/action", body={"action": "pass", "target": slot[0] + ("2" if slot[1] == "1" else "1")}, headers=auth(n))
             assert r.status_code == 200, r.text
+    live = req("get", f"/match/{match_id}/events").json()
+    assert any(e["event_type"] == "pass" and e["agent_id"] for e in live), "no live events"
     rep_report = None
     for tick in range(150):
         r = req("post", f"/match/{match_id}/tick")
@@ -490,7 +494,9 @@ def T_agent_wiring():
     assert req("get", "/agent/schedule", headers=auth).json()["action"] == "wait"
     assert req("get", f"/match/{m}/rep/breakdown").status_code == 403
     req("post", f"/match/{m}/forfeit")
-    return "schedule, stats, breakdown, history"
+    sim = [req("post", "/simulator", params={"agent_id": "bot_1"}) for _ in range(2)]
+    assert sim[0].status_code == 200 and sim[0].json()["likely_club"] == sim[1].json()["likely_club"]
+    return "schedule, stats, breakdown, history, simulator"
 test("Agent endpoints in the guides work", T_agent_wiring)
 
 
