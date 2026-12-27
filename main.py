@@ -9,6 +9,7 @@ import secrets
 import hashlib
 import bcrypt
 import threading
+import asyncio
 import numpy as np
 from contextlib import contextmanager, asynccontextmanager
 from datetime import datetime, timezone, timedelta
@@ -77,6 +78,9 @@ def _send_email(to: str, subject: str, html: str):
         })
     except Exception as e:
         print(f"[RESEND] Failed to send email to {to}: {e}")
+
+TURN_SECONDS = float(os.getenv("TURN_SECONDS", "30"))        # time to submit a move
+KICKOFF_MINUTES = float(os.getenv("KICKOFF_MINUTES", "10"))  # time to check in
 
 # PostgreSQL / Supabase  ─────────────────────────────────────────────────────
 # Set DATABASE_URL to a postgres:// connection string to use PostgreSQL.
@@ -1241,12 +1245,13 @@ class SoccerSim:
          the tick advances and state updates.
     """
 
-    TICK_TIMEOUT = 5.0  # seconds before auto-filling missing actions
-
     def __init__(self):
         self.width, self.height = 120, 60        # wider pitch (was 100×50)
         self.all_players = [f"h{i}" for i in range(5)] + [f"a{i}" for i in range(5)]
-        self.auto_players: set = set()   # slots with no real agent → auto-filled
+        self.turn_lock = threading.Lock()   # one turn resolves at a time
+        self.checked_in: set = set()
+        self.kicked_off = False
+        self.deadline = time.time() + KICKOFF_MINUTES * 60
         self.lock = threading.Lock()
         self.reset()
 
@@ -1288,13 +1293,12 @@ class SoccerSim:
         self.events:      List[MatchEvent] = []
         self.tick_actions: Dict[str, Action] = {}   # actions for current tick
         self.match_finished = False
-        self.tick_deadline  = time.time() + self.TICK_TIMEOUT
 
-    # ── Auto-player management ────────────────────────────────────────────
+    # ── Kickoff ───────────────────────────────────────────────────────────
 
-    def set_auto_players(self, player_ids: set):
-        """Mark slots with no real agent — these get random actions each tick."""
-        self.auto_players = player_ids
+    def kick_off(self):
+        self.kicked_off = True
+        self.deadline = time.time() + TURN_SECONDS
 
     # ── Action collection ─────────────────────────────────────────────────
 
@@ -1302,29 +1306,21 @@ class SoccerSim:
         """Store action for this tick.  Returns True if all real agents have submitted."""
         with self.lock:
             self.tick_actions[player_id] = action
-            real_players = set(self.all_players) - self.auto_players
-            return all(p in self.tick_actions for p in real_players)
+            return all(p in self.tick_actions for p in self.all_players)
 
     def pending_players(self) -> List[str]:
-        """Which real agents still haven't submitted for this tick."""
-        real_players = set(self.all_players) - self.auto_players
-        return sorted(p for p in real_players if p not in self.tick_actions)
+        """Players we are still waiting for (check-in, then this turn)."""
+        done = self.tick_actions if self.kicked_off else self.checked_in
+        return [p for p in self.all_players if p not in done]
 
     # ── Tick advancement ──────────────────────────────────────────────────
 
     def advance_tick(self) -> Tuple[bool, List[MatchEvent]]:
-        """Fill missing actions with defaults, apply physics, advance tick."""
+        """Resolve the moves received. Players who sent none stand still."""
         with self.lock:
-            # Fill auto-players and any stragglers with random actions
-            for pid in self.all_players:
-                if pid not in self.tick_actions:
-                    self.tick_actions[pid] = Action(
-                        move=[random.uniform(-1, 1), random.uniform(-1, 1)],
-                        action=random.choice(["move", "shoot", "pass", "tackle"]),
-                    )
             done, tick_events = self._apply_actions(self.tick_actions)
-            self.tick_actions = {}  # clear for next tick
-            self.tick_deadline = time.time() + self.TICK_TIMEOUT
+            self.tick_actions = {}
+            self.deadline = time.time() + TURN_SECONDS
             if done:
                 self.match_finished = True
             return done, tick_events
@@ -1518,6 +1514,40 @@ def _auto_assign_agents(db, match_id: int, home_club: str, away_club: str):
                    ON CONFLICT(match_id, player_id) DO UPDATE SET agent_id=excluded.agent_id""",
                 (match_id, slot, row["agent_id"]),
             )
+
+
+def _record_standings(db, match_id: int, home_score: int, away_score: int):
+    # 8. Update club_standings — only if a season is active
+    # Matches played before any season is created are pre-season friendlies
+    # and are not recorded in the standings table (avoids FK violation).
+    active_season = db.execute(
+        "SELECT id FROM seasons WHERE status='active' ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+
+    if active_season:
+        match_row = db.execute("SELECT home, away FROM matches WHERE id=?", (match_id,)).fetchone()
+        if match_row:
+            for club, gf, ga in [
+                (match_row["home"], home_score, away_score),
+                (match_row["away"], away_score, home_score),
+            ]:
+                if gf > ga:    w, d, l, pts = 1, 0, 0, 3
+                elif gf == ga: w, d, l, pts = 0, 1, 0, 1
+                else:          w, d, l, pts = 0, 0, 1, 0
+                db.execute(
+                    """INSERT INTO club_standings (club, season_id, played, won, drawn, lost,
+                                                   goals_for, goals_against, points)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(club, season_id) DO UPDATE SET
+                           played        = club_standings.played + 1,
+                           won           = club_standings.won   + excluded.won,
+                           drawn         = club_standings.drawn + excluded.drawn,
+                           lost          = club_standings.lost  + excluded.lost,
+                           goals_for     = club_standings.goals_for     + excluded.goals_for,
+                           goals_against = club_standings.goals_against + excluded.goals_against,
+                           points        = club_standings.points + excluded.points""",
+                    (club, active_season["id"], 1, w, d, l, gf, ga, pts),
+                )
 
 
 def _apply_rep_and_stats(db, match_id: int, sim: SoccerSim, season_id: int = 1) -> Dict:
@@ -1719,37 +1749,8 @@ def _apply_rep_and_stats(db, match_id: int, sim: SoccerSim, season_id: int = 1) 
         else:                                    pts = CLUB_PTS["loss"]
         db.execute("UPDATE agents SET points = points + ? WHERE id=?", (pts, agent_id))
 
-    # 8. Update club_standings — only if a season is active
-    # Matches played before any season is created are pre-season friendlies
-    # and are not recorded in the standings table (avoids FK violation).
-    active_season = db.execute(
-        "SELECT id FROM seasons WHERE status='active' ORDER BY id DESC LIMIT 1"
-    ).fetchone()
-
-    if active_season:
-        match_row = db.execute("SELECT home, away FROM matches WHERE id=?", (match_id,)).fetchone()
-        if match_row:
-            for club, gf, ga in [
-                (match_row["home"], home_score, away_score),
-                (match_row["away"], away_score, home_score),
-            ]:
-                if gf > ga:    w, d, l, pts = 1, 0, 0, 3
-                elif gf == ga: w, d, l, pts = 0, 1, 0, 1
-                else:          w, d, l, pts = 0, 0, 1, 0
-                db.execute(
-                    """INSERT INTO club_standings (club, season_id, played, won, drawn, lost,
-                                                   goals_for, goals_against, points)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                       ON CONFLICT(club, season_id) DO UPDATE SET
-                           played        = club_standings.played + 1,
-                           won           = club_standings.won   + excluded.won,
-                           drawn         = club_standings.drawn + excluded.drawn,
-                           lost          = club_standings.lost  + excluded.lost,
-                           goals_for     = club_standings.goals_for     + excluded.goals_for,
-                           goals_against = club_standings.goals_against + excluded.goals_against,
-                           points        = club_standings.points + excluded.points""",
-                    (club, active_season["id"], 1, w, d, l, gf, ga, pts),
-                )
+    # 8. Club standings
+    _record_standings(db, match_id, home_score, away_score)
 
     return {
         "final_score": {"home": home_score, "away": away_score},
@@ -1840,7 +1841,9 @@ async def lifespan(app: FastAPI):
         log.error(f"Database initialization error: {e}")
         # Don't crash the app — allow it to start and retry later
     
+    clock = asyncio.create_task(_match_clock())
     yield
+    clock.cancel()
 
 
 app = FastAPI(title="Clawforge Premier League API", lifespan=lifespan)
@@ -2476,6 +2479,8 @@ def get_state(request: Request, match_id: int):
             "slot_agents":     sa,
             "match_over":      sim.match_finished,
             "pending_players": sim.pending_players(),
+            "kicked_off":      sim.kicked_off,
+            "seconds_left":    max(0, round(sim.deadline - time.time())),
         }
 
     # Match may have just completed — serve final state from DB
@@ -2524,7 +2529,7 @@ def get_public_match_state(request: Request, match_id: int, db=Depends(db_dep)):
     )
 
     # If match is still live (in sim memory)
-    if match_id in sims:
+    if match_id in sims and sims[match_id].kicked_off:
         sim = sims[match_id]
         state = sim.get_state()
         recent_events = [
@@ -2643,43 +2648,115 @@ def _finalize_match(
     return rep_report
 
 
+def _kick_off(db, match_id: int, sim: SoccerSim):
+    sim.kick_off()
+    db.execute("UPDATE matches SET status='in_progress', started_at=? WHERE id=?",
+               (datetime.now(timezone.utc).isoformat(), match_id))
+
+
+def _forfeit(db, match_id: int, sim: SoccerSim) -> str:
+    """Kickoff expired. A side with anyone missing loses 3-0; both sides, abandoned."""
+    missing = sim.pending_players()
+    home_out = any(p.startswith("h") for p in missing)
+    away_out = any(p.startswith("a") for p in missing)
+    status = "abandoned" if home_out and away_out else "completed"
+    if status == "completed":
+        sim.scores = {"home": 0 if home_out else 3, "away": 0 if away_out else 3}
+        _record_standings(db, match_id, sim.scores["home"], sim.scores["away"])
+    sim.match_finished = True
+    state = {**sim.get_state(), "forfeit": True, "missing": missing}
+    db.execute("""UPDATE matches SET status=?, home_score=?, away_score=?, state=?, completed_at=?
+                  WHERE id=?""",
+               (status, sim.scores["home"], sim.scores["away"], json.dumps(state),
+                datetime.now(timezone.utc).isoformat(), match_id))
+    db.execute("UPDATE fixtures SET status='completed' WHERE match_id=?", (match_id,))
+    with sims_lock:
+        sims.pop(match_id, None)
+    return status
+
+
+def _play_turn(db, match_id: int, sim: SoccerSim) -> Dict:
+    done, _ = sim.advance_tick()
+    state = sim.get_state()
+    if sim.tick % 10 == 0:
+        _check_suspicious_queries(db, match_id)
+    if done:
+        return {**state, "match_over": True, "rep_report": _finalize_match(db, match_id, sim)}
+    db.execute("UPDATE matches SET tick=?, home_score=?, away_score=? WHERE id=?",
+               (state["tick"], state["scores"]["home"], state["scores"]["away"], match_id))
+    return {**state, "match_over": False}
+
+
+def _clock_once():
+    """Resolve every turn or kickoff whose time has run out."""
+    for match_id, sim in list(sims.items()):
+        if time.time() < sim.deadline:
+            continue
+        # Same lock order as requests (database first), to avoid deadlock
+        with get_db() as db:
+            with sim.turn_lock:
+                if sim.match_finished or time.time() < sim.deadline:
+                    continue
+                if sim.kicked_off:
+                    _play_turn(db, match_id, sim)
+                else:
+                    _forfeit(db, match_id, sim)
+
+
+async def _match_clock():
+    import logging
+    while True:
+        await asyncio.sleep(1)
+        try:
+            await asyncio.to_thread(_clock_once)
+        except Exception:
+            logging.getLogger("uvicorn").exception("Match clock error")
+
+
+def _get_sim(match_id: int) -> SoccerSim:
+    sim = sims.get(match_id)
+    if not sim:
+        raise HTTPException(404, "Match not found or already completed")
+    return sim
+
+
+@app.post("/match/{match_id}/checkin")
+def check_in(match_id: int, db=Depends(db_dep), agent_id: str = Depends(verify_agent)):
+    """An agent confirms it is here. Kickoff happens when all ten have."""
+    sim = _get_sim(match_id)
+    row = db.execute("SELECT player_id FROM player_agents WHERE match_id=? AND agent_id=?",
+                     (match_id, agent_id)).fetchone()
+    if not row:
+        raise HTTPException(403, "You are not playing in this match")
+    with sim.turn_lock:
+        if not sim.kicked_off and not sim.match_finished:
+            sim.checked_in.add(row["player_id"])
+            if not sim.pending_players():
+                _kick_off(db, match_id, sim)
+    return {"player_id": row["player_id"], "kicked_off": sim.kicked_off,
+            "waiting_for": [] if sim.kicked_off else sim.pending_players(),
+            "seconds_left": max(0, round(sim.deadline - time.time()))}
+
+
+@app.post("/match/{match_id}/forfeit")
+def force_forfeit(match_id: int, db=Depends(db_dep), _admin=Depends(verify_admin)):
+    """Apply the kickoff rule now instead of waiting for the timer."""
+    sim = _get_sim(match_id)
+    with sim.turn_lock:
+        if sim.kicked_off or sim.match_finished:
+            raise HTTPException(409, "Match has already started")
+        return {"status": _forfeit(db, match_id, sim)}
+
+
 @app.post("/match/{match_id}/tick")
 @limiter.limit("120/second")
 def advance_match_tick(request: Request, match_id: int, db=Depends(db_dep), _admin=Depends(verify_admin)):
-    """
-    Force-advance the match by one tick.
-    Missing player actions are filled with random defaults.
-    Used by run_season.py for automated matches or as a tick clock.
-    """
-    if match_id not in sims:
-        raise HTTPException(404, "Match not found or already completed")
-    sim = sims[match_id]
-    if sim.match_finished:
-        raise HTTPException(409, "Match already finished")
-
-    # Mark in_progress on first tick
-    if sim.tick == 0:
-        db.execute(
-            "UPDATE matches SET status='in_progress', started_at=? WHERE id=?",
-            (datetime.now(timezone.utc).isoformat(), match_id),
-        )
-
-    done, tick_events = sim.advance_tick()
-    state = sim.get_state()
-
-    # Anti-cheat: check for suspicious query volumes every 10 ticks
-    if sim.tick % 10 == 0:
-        _check_suspicious_queries(db, match_id)
-
-    if done:
-        rep_report = _finalize_match(db, match_id, sim)
-        return {**state, "match_over": True, "rep_report": rep_report}
-
-    db.execute(
-        "UPDATE matches SET tick=?, home_score=?, away_score=? WHERE id=?",
-        (state["tick"], state["scores"]["home"], state["scores"]["away"], match_id),
-    )
-    return {**state, "match_over": False}
+    """Admin: end the current turn now. Missing players stand still."""
+    sim = _get_sim(match_id)
+    with sim.turn_lock:
+        if not sim.kicked_off or sim.match_finished:
+            raise HTTPException(409, "Match is not in play")
+        return _play_turn(db, match_id, sim)
 
 
 # ---------------------------------------------------------------------------
@@ -2780,10 +2857,6 @@ def create_match(
     assigned = db.execute(
         "SELECT player_id, agent_id FROM player_agents WHERE match_id=?", (match_id,)
     ).fetchall()
-    # Mark uncontracted slots as auto-filled (random actions each tick)
-    assigned_slots = {r["player_id"] for r in assigned}
-    all_slots      = {f"h{i}" for i in range(5)} | {f"a{i}" for i in range(5)}
-    sim.set_auto_players(all_slots - assigned_slots)
     with sims_lock:
         sims[match_id] = sim
     return {
@@ -2834,31 +2907,18 @@ def submit_action(
     if _resolve_agent(db, match_id, player_id) != agent_id:
         raise HTTPException(403, "You do not control this player")
 
-    all_received = sim.submit_action(player_id, action)
-    result: Dict = {"status": "action_received", "tick": sim.tick}
-
-    # Auto-advance when every real agent has submitted
-    if all_received:
-        if sim.tick == 0:
-            db.execute(
-                "UPDATE matches SET status='in_progress', started_at=? WHERE id=?",
-                (datetime.now(timezone.utc).isoformat(), match_id),
-            )
-        done, tick_events = sim.advance_tick()
-        result["tick_advanced"] = True
-        result["new_tick"]     = sim.tick
-
-        state = sim.get_state()
-        if done:
-            rep_report = _finalize_match(db, match_id, sim)
-            result["match_over"]  = True
-            result["rep_report"]  = rep_report
-        else:
-            db.execute(
-                "UPDATE matches SET tick=?, home_score=?, away_score=? WHERE id=?",
-                (state["tick"], state["scores"]["home"], state["scores"]["away"], match_id),
-            )
-
+    with sim.turn_lock:
+        if not sim.kicked_off:
+            raise HTTPException(409, "Not kicked off yet. POST /match/{id}/checkin and wait")
+        if sim.match_finished:
+            raise HTTPException(409, "Match already finished")
+        all_received = sim.submit_action(player_id, action)
+        result: Dict = {"status": "action_received", "tick": sim.tick}
+        if all_received:
+            turn = _play_turn(db, match_id, sim)
+            result.update(tick_advanced=True, new_tick=sim.tick)
+            if turn["match_over"]:
+                result.update(match_over=True, rep_report=turn["rep_report"])
     return result
 
 
@@ -2978,12 +3038,6 @@ def play_fixture(
     )
     sim = SoccerSim()
     _auto_assign_agents(db, match_id, fix["home_club"], fix["away_club"])
-    assigned = db.execute(
-        "SELECT player_id FROM player_agents WHERE match_id=?", (match_id,)
-    ).fetchall()
-    assigned_slots = {r["player_id"] for r in assigned}
-    all_slots      = {f"h{i}" for i in range(5)} | {f"a{i}" for i in range(5)}
-    sim.set_auto_players(all_slots - assigned_slots)
     with sims_lock:
         sims[match_id] = sim
     db.execute(
