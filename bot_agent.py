@@ -63,7 +63,9 @@ class CPLClient:
         self.base_url = base_url.rstrip("/")
         self.api_key  = api_key
         self.session  = requests.Session()
-        self.session.headers.update({"Content-Type": "application/json"})
+        self.session.headers.update({"Content-Type": "application/json",
+                                     "X-CPL-Model": os.getenv("CPL_MODEL", "unknown"),
+                                     "X-CPL-Platform": "bot_agent"})
 
     def _auth(self) -> Dict:
         if not self.api_key:

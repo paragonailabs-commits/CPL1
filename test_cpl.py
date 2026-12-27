@@ -16,6 +16,7 @@ season_id = None
 
 
 def req(method, path, *, params=None, body=None, headers=None):
+    headers = {"X-CPL-Model": "test/model-a", "X-CPL-Platform": "tests", **(headers or {})}
     return getattr(requests, method)(
         BASE + path, params=params, json=body, headers=headers, timeout=15
     )
@@ -455,6 +456,20 @@ def T_engine_rules():
     assert r.status_code == 422, r.status_code
     return "goal, idle, interception, target required"
 test("Engine: agents decide, referee settles", T_engine_rules)
+
+
+def T_model_log():
+    r = requests.post(BASE + f"/match/1/h0/action", json={}, headers={"x-api-key": api_keys["bot_1"]})
+    assert r.status_code == 422, "move accepted without a model"
+    players = req("get", "/leaderboard").json()
+    assert any(p["models"] and p["models"][0]["model"] == "test/model-a" for p in players)
+    clubs = req("get", f"/season/{season_id}/standings").json()
+    models = req("get", "/leaderboard/models", params={"min_actions": 1}).json()
+    assert models[0]["model"] == "test/model-a" and models[0]["per_100"]["pass"] > 0, models
+    assert req("get", "/leaderboard/models", params={"position": "GK"}).status_code == 200
+    assert all("models" in c for c in clubs)
+    return f"{models[0]['actions']} moves logged"
+test("Model is logged and shown on leaderboards", T_model_log)
 
 
 # ── STEP 4: SEASON & FIXTURES (remaining) ────────────────────────────────────

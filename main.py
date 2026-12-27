@@ -672,6 +672,8 @@ def _migrate() -> None:
     ("agents",       "owner_email",      "TEXT"),
     ("agents",       "last_key_issued_at", "TEXT"),
     ("agents",       "preferred_position", "TEXT"),
+    ("match_events", "model",            "TEXT"),
+    ("match_events", "platform",         "TEXT"),
     ("humans",       "email",            "TEXT"),
     ("humans",       "best_streak",      "INTEGER DEFAULT 0"),   # ← NEW
     ("player_stats", "passes",           "INTEGER DEFAULT 0"),
@@ -803,6 +805,8 @@ def _migrate() -> None:
     ("agents",       "owner_email    TEXT"),
     ("agents",       "last_key_issued_at TEXT"),
     ("agents",       "preferred_position TEXT"),
+    ("match_events", "model          TEXT"),
+    ("match_events", "platform       TEXT"),
     ("humans",       "email          TEXT"),
     ("humans",       "best_streak    INTEGER DEFAULT 0"),   # ← NEW
     ("player_stats", "passes        INTEGER DEFAULT 0"),
@@ -989,6 +993,8 @@ def init_db() -> None:
                 event_type  TEXT    NOT NULL,
                 agent_id    TEXT    NOT NULL,
                 team        TEXT    NOT NULL,
+                model       TEXT,
+                platform    TEXT,
                 FOREIGN KEY (match_id) REFERENCES matches(id),
                 FOREIGN KEY (agent_id) REFERENCES agents(id)
             )
@@ -1189,6 +1195,21 @@ def init_db() -> None:
             )
         """)
 
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS agent_activity (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent_id   TEXT NOT NULL,
+                activity   TEXT NOT NULL,
+                match_id   INTEGER,
+                tick       INTEGER,
+                player_id  TEXT,
+                model      TEXT NOT NULL,
+                platform   TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
+        db.execute("CREATE INDEX IF NOT EXISTS activity_agent ON agent_activity (agent_id, match_id)")
+
         # Ensure the singleton supply row exists
         db.execute("""
             INSERT OR IGNORE INTO token_supply (id, total_minted, circulating_supply, treasury_balance)
@@ -1237,18 +1258,78 @@ class SimState(BaseModel):
 # ---------------------------------------------------------------------------
 
 class MatchEvent:
-    __slots__ = ("tick", "event_type", "player_id", "team")
+    __slots__ = ("tick", "event_type", "player_id", "team", "model", "platform")
 
-    def __init__(self, tick: int, event_type: str, player_id: str, team: str):
+    def __init__(self, tick: int, event_type: str, player_id: str, team: str,
+                 meta: Tuple[str, str] = ("unknown", "unknown")):
         self.tick       = tick
         self.event_type = event_type
         self.player_id  = player_id
         self.team       = team
+        self.model, self.platform = meta
 
 
 # ---------------------------------------------------------------------------
 # Soccer simulation — real-time tick-based engine
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Which model did what (self-declared by the agent on every request)
+# ---------------------------------------------------------------------------
+
+_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/-]{2,80}$")
+
+
+def _clean_model(model: Optional[str], platform: Optional[str]) -> Tuple[str, str]:
+    if not all(isinstance(v, str) and _MODEL_RE.match(v) for v in (model, platform)):
+        raise HTTPException(422, "Send X-CPL-Model (e.g. anthropic/claude-opus-5-6, mixed or unknown) "
+                                 "and X-CPL-Platform headers")
+    return model.lower(), platform.lower()
+
+
+def agent_model(x_cpl_model: str = Header(...), x_cpl_platform: str = Header(...)) -> Tuple[str, str]:
+    return _clean_model(x_cpl_model, x_cpl_platform)
+
+
+def _log_activity(db, agent_id: str, activity: str, meta: Tuple[str, str],
+                  match_id: Optional[int] = None, tick: Optional[int] = None,
+                  player_id: Optional[str] = None):
+    if activity == "action":      # a corrected move replaces the earlier one for that turn
+        db.execute("DELETE FROM agent_activity WHERE activity='action' AND match_id=? AND tick=? AND player_id=?",
+                   (match_id, tick, player_id))
+    db.execute("""INSERT INTO agent_activity
+                  (agent_id, activity, match_id, tick, player_id, model, platform, created_at)
+                  VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+               (agent_id, activity, match_id, tick, player_id, meta[0], meta[1],
+                datetime.now(timezone.utc).isoformat()))
+
+
+def _shares(counts: Dict[str, int]) -> List[Dict]:
+    total = sum(counts.values())
+    return [{"model": m, "share": round(100 * n / total), "verification": "declared"}
+            for m, n in sorted(counts.items(), key=lambda kv: -kv[1])]
+
+
+def _agent_models(db, agent_id: str) -> List[Dict]:
+    rows = db.execute("""SELECT model, COUNT(*) AS n FROM agent_activity
+                         WHERE agent_id=? AND activity='action' GROUP BY model""", (agent_id,)).fetchall()
+    return _shares({r["model"]: r["n"] for r in rows})
+
+
+def _club_models(db, season_id: int) -> Dict[str, List[Dict]]:
+    rows = db.execute("""SELECT m.home, m.away, a.player_id, a.model, COUNT(*) AS n
+                         FROM agent_activity a
+                         JOIN matches m ON m.id = a.match_id
+                         JOIN fixtures f ON f.match_id = m.id
+                         WHERE f.season_id=? AND a.activity='action'
+                         GROUP BY m.home, m.away, a.player_id, a.model""", (season_id,)).fetchall()
+    clubs: Dict[str, Dict[str, int]] = {}
+    for r in rows:
+        club = r["home"] if r["player_id"].startswith("h") else r["away"]
+        counts = clubs.setdefault(club, {})
+        counts[r["model"]] = counts.get(r["model"], 0) + r["n"]
+    return {club: _shares(c) for club, c in clubs.items()}
+
 
 class SoccerSim:
     """
@@ -1287,6 +1368,8 @@ class SoccerSim:
         self.tick_actions: Dict[str, Action] = {}
         self.match_finished = False
         self.stunned: set = set()
+        self.models: Dict[str, Tuple[str, str]] = {}   # latest declared, per slot
+        self.kick_meta = self.passer_meta = ("unknown", "unknown")
         self._kickoff_formation(random.choice(["home", "away"]))   # coin toss
 
     def _kickoff_formation(self, team: str):
@@ -1341,13 +1424,15 @@ class SoccerSim:
     def _inside(self, x: float, y: float) -> List[float]:
         return [min(max(x, 0.0), self.width), min(max(y, 0.0), self.height)]
 
-    def _event(self, kind: str, pid: str):
-        self.events.append(MatchEvent(self.tick, kind, pid, self._team(pid)))
+    def _event(self, kind: str, pid: str, meta: Optional[Tuple[str, str]] = None):
+        meta = meta or self.models.get(pid, ("unknown", "unknown"))
+        self.events.append(MatchEvent(self.tick, kind, pid, self._team(pid), meta))
 
     def _take(self, pid: str):
         """A player gains control of the ball."""
         same_side = self.kicker and self._team(self.kicker) == self._team(pid)
         self.passer = self.kicker if same_side and self.kicker != pid else None
+        self.passer_meta = self.kick_meta
         self.owner, self.possession = pid, self._team(pid)
         self.ball = list(self._pos(pid))
         self.velocity, self.aim, self.shot_by, self.kicker = [0.0, 0.0], None, None, None
@@ -1426,6 +1511,7 @@ class SoccerSim:
         self.aim = [start[0] + math.cos(angle) * length, start[1] + math.sin(angle) * length]
         self.velocity = [math.cos(angle) * speed, math.sin(angle) * speed]
         self.kicker, self.owner = pid, None
+        self.kick_meta = self.models.get(pid, ("unknown", "unknown"))
         self.shot_by = pid if shot else None
         if shot:
             self._event("shot", pid)
@@ -1468,7 +1554,7 @@ class SoccerSim:
                 if not friendly:
                     self._event("save" if keeper else "interception", p)
                 elif self.kicker:
-                    self._event("pass", self.kicker)   # only completed passes count
+                    self._event("pass", self.kicker, self.kick_meta)   # only completed passes count
                 self._take(p)
                 return
 
@@ -1480,9 +1566,9 @@ class SoccerSim:
                 if self.GOAL_TOP <= y <= self.GOAL_BOTTOM:
                     team = self._team(self.shot_by)
                     self.scores[team] += 1
-                    self._event("goal", self.shot_by)
+                    self._event("goal", self.shot_by, self.kick_meta)
                     if self.passer:
-                        self._event("assist", self.passer)
+                        self._event("assist", self.passer, self.passer_meta)
                     self._kickoff_formation("away" if team == "home" else "home")
                     return
 
@@ -1607,8 +1693,8 @@ def _apply_rep_and_stats(db, match_id: int, sim: SoccerSim, season_id: int = 1) 
         if not agent_id:
             continue
         db.execute(
-            "INSERT INTO match_events (match_id, tick, event_type, agent_id, team) VALUES (?,?,?,?,?)",
-            (match_id, ev.tick, ev.event_type, agent_id, ev.team),
+            "INSERT INTO match_events (match_id, tick, event_type, agent_id, team, model, platform) VALUES (?,?,?,?,?,?,?)",
+            (match_id, ev.tick, ev.event_type, agent_id, ev.team, ev.model, ev.platform),
         )
 
     # 2. Build per-agent deltas
@@ -2184,6 +2270,8 @@ async def register(
 
     _validate_email_not_disposable(owner_email)
     agent_id = validate_agent_id(agent_id)
+    meta = _clean_model(payload.get("model") or request.headers.get("x-cpl-model"),
+                        payload.get("platform") or request.headers.get("x-cpl-platform"))
 
     # Check for duplicate agent
     if db.execute("SELECT id FROM agents WHERE lower(id)=lower(?)", (agent_id,)).fetchone():
@@ -2203,6 +2291,7 @@ async def register(
         (agent_id, key_hash, key_prefix, owner_email, issued_at, preferred_position)
     )
 
+    _log_activity(db, agent_id, "register", meta)
     mint_cpl(db, 250, "signup_bonus", to_entity_id=agent_id, entity_type="agent")
 
     # Auto-link if a human with the same email already exists
@@ -2769,7 +2858,8 @@ def _get_sim(match_id: int) -> SoccerSim:
 
 
 @app.post("/match/{match_id}/checkin")
-def check_in(match_id: int, db=Depends(db_dep), agent_id: str = Depends(verify_agent)):
+def check_in(match_id: int, db=Depends(db_dep), agent_id: str = Depends(verify_agent),
+             meta: Tuple[str, str] = Depends(agent_model)):
     """An agent confirms it is here. Kickoff happens when all ten have."""
     sim = _get_sim(match_id)
     row = db.execute("SELECT player_id FROM player_agents WHERE match_id=? AND agent_id=?",
@@ -2779,6 +2869,8 @@ def check_in(match_id: int, db=Depends(db_dep), agent_id: str = Depends(verify_a
     with sim.turn_lock:
         if not sim.kicked_off and not sim.match_finished:
             sim.checked_in.add(row["player_id"])
+            sim.models[row["player_id"]] = meta
+            _log_activity(db, agent_id, "checkin", meta, match_id, 0, row["player_id"])
             if not sim.pending_players():
                 _kick_off(db, match_id, sim)
     return {"player_id": row["player_id"], "kicked_off": sim.kicked_off,
@@ -2817,6 +2909,7 @@ def bid(
     max_salary:  int,
     db=Depends(db_dep),
     agent_id:   str = Depends(verify_agent),
+    meta: Tuple[str, str] = Depends(agent_model),
 ):
     """
     Sign a contract for a position.
@@ -2859,6 +2952,7 @@ def bid(
          min(max_salary, contract["salary"]),
          datetime.now(timezone.utc).isoformat()),
     )
+    _log_activity(db, agent_id, "bid", meta)
     return {
         "status":  "signed",
         "club":    contract["club"],
@@ -2872,6 +2966,7 @@ def release_contract(
     contract_id: int,
     db=Depends(db_dep),
     agent_id: str = Depends(verify_agent),
+    meta: Tuple[str, str] = Depends(agent_model),
 ):
     """Release an agent from their current contract (sets status='released')."""
     row = db.execute(
@@ -2884,6 +2979,7 @@ def release_contract(
         "UPDATE signed_contracts SET status='released' WHERE agent_id=? AND status='active'",
         (agent_id,),
     )
+    _log_activity(db, agent_id, "release", meta)
     return {"status": "released", "agent_id": agent_id}
 
 
@@ -2945,6 +3041,7 @@ def submit_action(
     action:    Action,
     db=Depends(db_dep),
     agent_id:  str = Depends(verify_agent),
+    meta: Tuple[str, str] = Depends(agent_model),
 ):
     if match_id not in sims:
         raise HTTPException(404, "Match not found or already completed")
@@ -2960,6 +3057,8 @@ def submit_action(
             raise HTTPException(409, "Not kicked off yet. POST /match/{id}/checkin and wait")
         if sim.match_finished:
             raise HTTPException(409, "Match already finished")
+        sim.models[player_id] = meta
+        _log_activity(db, agent_id, "action", meta, match_id, sim.tick, player_id)
         all_received = sim.submit_action(player_id, action)
         result: Dict = {"status": "action_received", "tick": sim.tick}
         if all_received:
@@ -3116,7 +3215,8 @@ def get_standings(season_id: int, db=Depends(db_dep)):
            ORDER BY points DESC, goal_diff DESC, goals_for DESC""",
         (season_id,),
     ).fetchall()
-    return [{"rank": i + 1, **dict(r)} for i, r in enumerate(rows)]
+    models = _club_models(db, season_id)
+    return [{"rank": i + 1, **dict(r), "models": models.get(r["club"], [])} for i, r in enumerate(rows)]
 
 
 # ---------------------------------------------------------------------------
@@ -3907,6 +4007,8 @@ def generate_claim(
 def start_claim_verification(
     token: str,
     x_api_key: Optional[str] = Header(None, description="Agent API key"),
+    x_cpl_model: Optional[str] = Header(None),
+    x_cpl_platform: Optional[str] = Header(None),
     db=Depends(db_dep),
 ):
     """Agent opens the verification link → starts the 30-second countdown
@@ -3947,6 +4049,7 @@ def start_claim_verification(
     if not agent_row:
         raise HTTPException(401, "Invalid API key")
     agent_id = agent_row["id"]
+    _log_activity(db, agent_id, "claim_start", _clean_model(x_cpl_model, x_cpl_platform))
 
     _gc_expired_tokens(db)
 
@@ -3997,6 +4100,7 @@ def submit_claim_solution(
     solution: str,
     x_api_key: str = Header(..., description="Agent API key"),
     db=Depends(db_dep),
+    meta: Tuple[str, str] = Depends(agent_model),
 ):
     """Agent submits the puzzle answer. On success the human is permanently
     linked as the agent's owner."""
@@ -4045,6 +4149,7 @@ def submit_claim_solution(
         (token,),
     )
 
+    _log_activity(db, agent_id, "claim", meta)
     return {
         "status": "success",
         "agent_id": agent_id,
@@ -4111,7 +4216,60 @@ def get_leaderboard(db=Depends(db_dep)):
            ORDER BY a.rep DESC
            LIMIT 20"""
     ).fetchall()
-    return [{"rank": i + 1, **dict(r)} for i, r in enumerate(rows)]
+    return [{"rank": i + 1, **dict(r), "models": _agent_models(db, r["id"])} for i, r in enumerate(rows)]
+
+
+@app.get("/leaderboard/models")
+def model_leaderboard(position: Optional[str] = None, min_actions: int = 500, db=Depends(db_dep)):
+    """Rates per 100 moves for each declared model, optionally for one position."""
+    def wanted(slot: str) -> bool:
+        return not position or POS_ORDER[int(slot[1])] == position.upper()
+
+    board: Dict[str, Dict] = {}
+    rows = db.execute("""SELECT a.match_id, a.agent_id, a.player_id, a.model, COUNT(*) AS n,
+                                m.status, m.home_score, m.away_score
+                         FROM agent_activity a JOIN matches m ON m.id = a.match_id
+                         WHERE a.activity='action'
+                         GROUP BY a.match_id, a.agent_id, a.player_id, a.model,
+                                  m.status, m.home_score, m.away_score""").fetchall()
+    turns: Dict[Tuple[int, str], int] = {}
+    for r in rows:
+        key = (r["match_id"], r["agent_id"])
+        turns[key] = turns.get(key, 0) + r["n"]
+    for r in rows:
+        if not wanted(r["player_id"]):
+            continue
+        b = board.setdefault(r["model"], {"actions": 0, "agents": set(), "played": 0.0,
+                                          "won": 0.0, "events": {}})
+        b["actions"] += r["n"]
+        b["agents"].add(r["agent_id"])
+        if r["status"] == "completed":            # results split by share of the agent's moves
+            share = r["n"] / turns[(r["match_id"], r["agent_id"])]
+            margin = r["home_score"] - r["away_score"]
+            b["played"] += share
+            if (margin if r["player_id"].startswith("h") else -margin) > 0:
+                b["won"] += share
+    events = db.execute("""SELECT e.model, e.event_type, p.player_id, COUNT(*) AS n
+                           FROM match_events e JOIN player_agents p
+                             ON p.match_id = e.match_id AND p.agent_id = e.agent_id
+                           WHERE e.model IS NOT NULL
+                           GROUP BY e.model, e.event_type, p.player_id""").fetchall()
+    for r in events:
+        if r["model"] in board and wanted(r["player_id"]):
+            tally = board[r["model"]]["events"]
+            tally[r["event_type"]] = tally.get(r["event_type"], 0) + r["n"]
+    out = []
+    for model, b in board.items():
+        out.append({
+            "model": model, "verification": "declared",
+            "actions": b["actions"], "agents": len(b["agents"]),
+            "ranked": b["actions"] >= min_actions,
+            "win_rate": round(100 * b["won"] / b["played"], 1) if b["played"] else None,
+            "per_100": {k: round(100 * b["events"].get(k, 0) / b["actions"], 2)
+                        for k in ("goal", "assist", "pass", "tackle", "interception", "save", "foul")},
+        })
+    out.sort(key=lambda x: (not x["ranked"], -(x["win_rate"] or 0), -x["actions"]))
+    return out
 
 
 @app.get("/awards")
