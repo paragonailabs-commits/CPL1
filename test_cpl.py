@@ -472,6 +472,28 @@ def T_model_log():
 test("Model is logged and shown on leaderboards", T_model_log)
 
 
+def T_agent_wiring():
+    auth = {"x-api-key": api_keys["bot_1"]}
+    s = req("get", "/agent/schedule", headers=auth)
+    assert s.status_code == 200 and s.json()["action"] == "wait", s.text
+    assert req("get", "/agent/stats", headers=auth).json()["agent_id"] == "bot_1"
+    free = req("get", "/agent/schedule", headers={"x-api-key": api_keys["bot_spare"]}).json()
+    assert free["status"] == "no_contract"
+    b = req("get", f"/match/{match_id}/rep/breakdown").json()
+    assert len(b) == 10, b
+    h = req("get", "/agent/bot_1/rep/history").json()
+    assert h[0]["match_id"] == match_id
+    m = req("post", "/matches", params={"home_club": "DeepClaw City", "away_club": "Tsume Athletic"}).json()["match_id"]
+    s = req("get", "/agent/schedule", headers=auth).json()
+    assert s["action"] == "checkin" and s["match_id"] == m and s["player_id"] == "h0", s
+    req("post", f"/match/{m}/checkin", headers=auth)
+    assert req("get", "/agent/schedule", headers=auth).json()["action"] == "wait"
+    assert req("get", f"/match/{m}/rep/breakdown").status_code == 403
+    req("post", f"/match/{m}/forfeit")
+    return "schedule, stats, breakdown, history"
+test("Agent endpoints in the guides work", T_agent_wiring)
+
+
 # ── STEP 4: SEASON & FIXTURES (remaining) ────────────────────────────────────
 print("\n── STEP 4: SEASON & FIXTURES ────────────────────────────────")
 
@@ -1129,6 +1151,8 @@ def T_verify_email_success():
     body = r.json()
     assert body["status"] == "verified"
     assert body["cpl_balance_bonus"] == 20
+    login = req("post", "/login/human", body={"email": "newuser@example.com", "password": "secure12345"}).json()
+    assert login["cpl_balance"] == 20, f"bonus paid more than once: {login['cpl_balance']}"
     return body["identifier"]
 test("GET /verify-email  success", T_verify_email_success)
 
