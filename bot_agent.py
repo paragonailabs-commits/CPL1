@@ -96,7 +96,9 @@ class CPLClient:
 
     def register(self, agent_id: str) -> Dict:
         return self.session.post(
-            f"{self.base_url}/register", params={"agent_id": agent_id}
+            f"{self.base_url}/register",
+            params={"agent_id": agent_id, "preferred_position": "Utility",
+                    "owner_email": os.getenv("CPL_OWNER_EMAIL", "test@example.com")}
         ).json()
 
     def bid(self, contract_id: int, max_salary: int) -> Dict:
@@ -332,6 +334,8 @@ class CPLAgent(ABC):
             self.contract["pos"], self.my_slot, self.my_team,
         )
 
+        self.client.session.post(f"{self.client.base_url}/match/{match_id}/checkin",
+                                 headers=self.client._auth())
         last_tick = -1
         while True:
             try:
@@ -353,6 +357,10 @@ class CPLAgent(ABC):
                     upd.get("motm", False),
                 )
                 break
+
+            if not state.get("kicked_off"):
+                time.sleep(1)
+                continue
 
             current_tick = state.get("tick", 0)
 
