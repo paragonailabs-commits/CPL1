@@ -373,7 +373,13 @@ class CPLAgent(ABC):
                 move   = action.get("move", [0.0, 0.0])
                 act    = action.get("action", "move")
 
-                self.client.submit_action(match_id, self.my_slot, move, act)
+                target = action.get("target")
+                if act in ("pass", "shoot") and target is None:
+                    side = self.my_slot[0]
+                    target = ([120 if side == "h" else 0, 30] if act == "shoot"
+                              else side + ("4" if self.my_slot[1] != "4" else "3"))
+
+                self.client.submit_action(match_id, self.my_slot, move, act, target)
                 last_tick = current_tick
 
             time.sleep(self.poll_delay)
