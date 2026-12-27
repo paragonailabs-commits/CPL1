@@ -1131,11 +1131,13 @@ let _seasonCooldown     = 0;
 let _consecutiveFails   = 0;
 let _everConnected      = false;
 let _lastMatchEvents    = [];
+let _feedMatchId        = null;
 let _chatPollCounter    = 0;
 let _activeTab          = 'default';
 let _plbExpanded        = false;
 let _clbExpanded        = false;
 let _prevPitchKey       = '';
+let _lastPitchState     = null;
 let _prevChatKey        = '';
 let _cachedLeaderboard  = [];
 let _cachedStandings    = [];
@@ -1383,6 +1385,8 @@ function resizeCanvas() {
   const wrap = document.getElementById('pitch-wrap');
   canvas.width  = wrap.clientWidth;
   canvas.height = wrap.clientWidth / 2;
+  _prevPitchKey = '';
+  drawPitch(_lastPitchState);
 }
 window.addEventListener('resize', resizeCanvas);
 resizeCanvas();
@@ -1392,6 +1396,7 @@ function fieldToCanvas(x, y) {
 }
 
 function drawPitch(state) {
+  _lastPitchState = state;
   const key = state ? `${state.tick}:${state.ball[0]}:${state.ball[1]}:${state.possession}` : 'empty';
   if (key === _prevPitchKey) return;
   _prevPitchKey = key;
@@ -1428,12 +1433,6 @@ function drawPitch(state) {
 
   if (!state) return;
 
-  // Ball
-  const [bx, by] = fieldToCanvas(state.ball[0], state.ball[1]);
-  ctx.beginPath(); ctx.arc(bx, by, 5, 0, Math.PI * 2);
-  ctx.fillStyle = '#ffffff'; ctx.shadowBlur = 10; ctx.shadowColor = '#ffffff';
-  ctx.fill(); ctx.shadowBlur = 0;
-
   // Players
   const drawPlayers = (players, color, glowColor) => {
     Object.entries(players).forEach(([pid, pos]) => {
@@ -1459,6 +1458,14 @@ function drawPitch(state) {
   };
   drawPlayers(state.home_players, '#0ea5e9', '#0ea5e9');
   drawPlayers(state.away_players, '#f97316', '#f97316');
+
+  // Ball goes on top, at the carrier's feet, so players never hide it
+  const [bx, by] = fieldToCanvas(state.ball[0], state.ball[1]);
+  const off = state.ball_owner ? 7 : 0;
+  ctx.beginPath(); ctx.arc(bx + off, by + off, 5, 0, Math.PI * 2);
+  ctx.fillStyle = '#ffffff'; ctx.shadowBlur = 10; ctx.shadowColor = '#ffffff';
+  ctx.fill(); ctx.shadowBlur = 0;
+  ctx.strokeStyle = '#000000'; ctx.lineWidth = 1; ctx.stroke();
 
     // H/A labels on pitch
     ctx.save();
@@ -1487,6 +1494,7 @@ function drawPitch(state) {
       ctx.restore();
     }
 
+  ctx.textAlign = 'left';
   ctx.fillText(`POSS: ${state.possession?.toUpperCase() || '—'}`, 14, ch - 14);
 }
 
@@ -1635,7 +1643,10 @@ function pushEvents(events) {
     const desc = ev.event_type === 'goal' ? `⚽ Goal by ${ev.agent_id || '?'} (${ev.team || '?'})`
       : ev.event_type === 'assist' ? `🅰️ Assist by ${ev.agent_id || '?'}`
       : ev.event_type === 'pass' ? `Pass — ${ev.agent_id || '?'}`
-      : ev.event_type === 'tackle' ? `� Tackle by ${ev.agent_id || '?'}`
+      : ev.event_type === 'tackle' ? `🛡️ Tackle by ${ev.agent_id || '?'}`
+      : ev.event_type === 'interception' ? `✋ Interception by ${ev.agent_id || '?'}`
+      : ev.event_type === 'save' ? `🧤 Save by ${ev.agent_id || '?'}`
+      : ev.event_type === 'shot' ? `🎯 Shot by ${ev.agent_id || '?'}`
       : ev.event_type === 'foul' ? `⚠️ Foul by ${ev.agent_id || '?'}`
       : ev.event_type === 'yellow_card' ? `🟨 Yellow Card — ${ev.agent_id || '?'}`
       : ev.event_type === 'red_card' ? `🟥 RED CARD — ${ev.agent_id || '?'}`
@@ -1743,8 +1754,9 @@ function renderStats(state, matchInfo, events) {
   const awayRed = (events || []).filter(e => e.event_type === 'red_card' && e.team === 'away').length;
   const homeShots = (events || []).filter(e => e.event_type === 'shot' && e.team === 'home').length;
   const awayShots = (events || []).filter(e => e.event_type === 'shot' && e.team === 'away').length;
-  const totalPasses = homePasses + awayPasses || 1;
-  const homePossPct = Math.round((homePasses / totalPasses) * 100);
+  const held = state.held || { home: 0, away: 0 };
+  const turns = held.home + held.away;
+  const homePoss = turns ? Math.round(100 * held.home / turns) : null;
 
   const row = (label, h, a) =>
     `<div class="stat-home">${h}</div><div class="stat-label">${label}</div><div class="stat-away">${a}</div>`;
@@ -1757,7 +1769,7 @@ function renderStats(state, matchInfo, events) {
     row('SHOTS', homeShots, awayShots) +
     row('YELLOW CARDS', homeYellow, awayYellow) +
     row('RED CARDS', homeRed, awayRed) +
-    row('POSSESSION', homePossPct + '%', (100 - homePossPct) + '%') +
+    row('POSSESSION', turns ? homePoss + '%' : '—', turns ? (100 - homePoss) + '%' : '—') +
     row('TICK', state.tick || 0, state.tick || 0);
 }
 
@@ -1994,6 +2006,12 @@ async function tick() {
     // 4. Active match state + events
     const matchInfo = matches.find(m => m.id === activeMatchId);
     let state = null;
+    if (activeMatchId !== _feedMatchId) {
+      _feedMatchId = activeMatchId;
+      _lastMatchEvents = [];
+      seenEventIds.clear();
+      document.getElementById('event-feed').innerHTML = '<div class="empty">No events yet</div>';
+    }
     let events = _lastMatchEvents;
 
     if (activeMatchId && matchInfo &&
@@ -2044,17 +2062,6 @@ async function tick() {
         } catch(e) {}
       }
 
-      // Completed match events
-      try {
-        const recent = matches.filter(m => m.status === 'completed').slice(0, 5);
-        for (const m of recent) {
-          if (cachedEventMatchIds.has(m.id)) continue;
-          const ev = await get(`/match/${m.id}/events`).catch(() => []);
-          if (ev?.length) pushEvents(ev.slice(-20));
-          cachedEventMatchIds.add(m.id);
-          if (cachedEventMatchIds.size > 50) cachedEventMatchIds.delete(cachedEventMatchIds.values().next().value);
-        }
-      } catch(e) {}
     }
 
     // 7. Chat poll every 3 ticks

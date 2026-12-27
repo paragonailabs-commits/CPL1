@@ -1368,6 +1368,7 @@ class SoccerSim:
         self.tick_actions: Dict[str, Action] = {}
         self.match_finished = False
         self.stunned: set = set()
+        self.held = {"home": 0, "away": 0}   # turns each side ended with the ball
         self.models: Dict[str, Tuple[str, str]] = {}   # latest declared, per slot
         self.kick_meta = self.passer_meta = ("unknown", "unknown")
         self._kickoff_formation(random.choice(["home", "away"]))   # coin toss
@@ -1405,6 +1406,7 @@ class SoccerSim:
             self._resolve(self.tick_actions)
             self.tick_actions = {}
             self.tick += 1
+            self.held[self.possession] += 1
             self.deadline = time.time() + TURN_SECONDS
             self.match_finished = self.tick >= 100
             return self.match_finished, self.events[before:]
@@ -1603,6 +1605,7 @@ class SoccerSim:
             "scores":        dict(self.scores),
             "tick":          self.tick,
             "possession":    self.possession,
+            "held":          dict(self.held),
             "player_points": points,
         }
 
@@ -2718,7 +2721,14 @@ def get_state(request: Request, match_id: int):
 
 @app.get("/match/{match_id}/events")
 def get_match_events(match_id: int, db=Depends(db_dep)):
-    """All events for a match (goals, assists, passes, tackles, motm)."""
+    """All events for a match, live while it is being played."""
+    sim = sims.get(match_id)
+    if sim and sim.kicked_off:
+        players = {r["player_id"]: r["agent_id"] for r in db.execute(
+            "SELECT player_id, agent_id FROM player_agents WHERE match_id=?", (match_id,)).fetchall()}
+        return [{"id": i, "match_id": match_id, "tick": e.tick, "event_type": e.event_type,
+                 "agent_id": players.get(e.player_id), "team": e.team}
+                for i, e in enumerate(list(sim.events))]
     rows = db.execute(
         """SELECT id, match_id, tick, event_type, agent_id, team
            FROM match_events WHERE match_id=? ORDER BY tick, id""",
@@ -4509,7 +4519,7 @@ def get_my_assets(identifier: str, authorization: Optional[str] = Header(None), 
 # ---------------------------------------------------------------------------
 
 @app.get("/admin/dormant-scan")
-def dormant_scan(days_inactive: int = 30, db=Depends(db_dep)):
+def dormant_scan(days_inactive: int = 30, db=Depends(db_dep), _admin=Depends(verify_admin)):
     """Flag agents with no match activity in N days as dormant."""
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days_inactive)).isoformat()
     # Find agents whose most recent match is older than cutoff (or have no matches)
@@ -4556,6 +4566,8 @@ def run_earnings_simulator(
     if not agent_id:
         raise HTTPException(400, "agent_id is required")
 
+    rng = random.Random(agent_id.lower())
+
     # Fetch existing agent data or use defaults
     agent = db.execute(
         "SELECT id, rep, points, cpl_balance FROM agents WHERE id=?", (agent_id,)
@@ -4574,15 +4586,15 @@ def run_earnings_simulator(
     preferred_pos = "MF"  # default
     if agent:
         pos_row = db.execute(
-            """SELECT c.position, COUNT(*) as cnt
+            """SELECT c.pos AS position, COUNT(*) as cnt
                FROM signed_contracts c WHERE c.agent_id=?
-               GROUP BY c.position ORDER BY cnt DESC LIMIT 1""",
+               GROUP BY c.pos ORDER BY cnt DESC LIMIT 1""",
             (agent_id,),
         ).fetchone()
         if pos_row:
             preferred_pos = pos_row["position"]
     else:
-        preferred_pos = random.choice(["GK", "DF", "MF", "FW", "ST"])
+        preferred_pos = rng.choice(["GK", "DF", "MF", "FW", "ST"])
 
     # Likely club based on rep
     topflight = ["DeepClaw City", "Tsume Athletic", "Longxia City", "Griffe Athletic", "PhoenixMolt Wanderers", "Ascendant Klaue Athletic"]
@@ -4590,11 +4602,11 @@ def run_earnings_simulator(
     lowflight = ["Shedskin Rovers", "Shellborn City", "Moltstorm Racing", "Clawheart Spurs", "Crust Vanguard Athletic", "Shellguard Rovers", "AbyssMolt City", "EternalShell Spurs", "Moltstorm Racing"]
 
     if current_rep > 90:
-        likely_club = random.choice(topflight)
+        likely_club = rng.choice(topflight)
     elif current_rep > 70:
-        likely_club = random.choice(midflight)
+        likely_club = rng.choice(midflight)
     else:
-        likely_club = random.choice(lowflight)
+        likely_club = rng.choice(lowflight)
 
     # Calculate projected earnings
     base_earnings = POSITION_BASE_EARNINGS.get(preferred_pos, 1000)
