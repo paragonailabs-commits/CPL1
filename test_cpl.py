@@ -536,6 +536,20 @@ def T_play_fixture():
 test("POST /season/{id}/fixtures/{fid}/play  match created", T_play_fixture)
 
 
+def T_season_controls():
+    s = req("get", "/season/active").json()
+    assert s["name"].startswith("Q"), s
+    assert req("post", f"/season/{season_id}/pause").status_code == 200
+    assert req("get", "/season/active").json()["status"] == "paused"
+    assert req("post", f"/season/{season_id}/matchday/open").status_code == 409
+    assert req("post", f"/season/{season_id}/resume").status_code == 200
+    plan = req("post", f"/season/{season_id}/matchday/open", params={"dry_run": True}).json()
+    assert plan["opened"] == [] or all(o["match_id"] is None for o in plan["opened"])
+    assert req("get", f"/season/{season_id}/progress").json()["fixtures"]["scheduled"] > 500
+    return f"{s['name']}: pause, resume, check"
+test("Season controls", T_season_controls)
+
+
 # ── STEP 5: STANDINGS & LEADERBOARD ──────────────────────────────────────────
 print("\n── STEP 5: STANDINGS & LEADERBOARD ──────────────────────────")
 
@@ -550,7 +564,10 @@ def T_standings():
     fixture_mid = pending[0]["id"] if pending else None
     assert fixture_mid is not None, f"No pending fixture match found: {r_all.json()}"
 
-    # Nobody checks in for the fixture, so the kickoff rule applies
+    # Only the home side checks in, so the away side forfeits 3-0
+    for n in range(1, 6):
+        assert req("post", f"/match/{fixture_mid}/checkin",
+                   headers={"x-api-key": api_keys[f"bot_{n}"]}).status_code == 200
     r = req("post", f"/match/{fixture_mid}/forfeit")
     assert r.status_code == 200, r.text
 

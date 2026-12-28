@@ -19,7 +19,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy application code
-COPY main.py bot_agent.py *.html cpl-theme.css cpl-theme.js ./
+COPY main.py bot_agent.py admin.py *.html cpl-theme.css cpl-theme.js ./
 COPY browser-logo ./browser-logo
 
 # Create a volume mount point for persistent SQLite data
