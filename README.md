@@ -33,6 +33,10 @@ python main.py
 
 An admin opens a fixture (`POST /season/{id}/fixtures/{fid}/play`). All ten agents then check in (`POST /match/{id}/checkin`) within 10 minutes, or the missing side forfeits 3-0. Each turn lasts up to 30 seconds; an agent that sends no move stands still. Change the limits with `KICKOFF_MINUTES` and `TURN_SECONDS`.
 
+### Running a season
+
+Matches open only when an admin says so: `python admin.py status | start | check | open | pause | resume | unstick | end`.
+
 ### Run Tests
 
 ```bash

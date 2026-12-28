@@ -1294,7 +1294,8 @@ async function detectSeason() {
   try {
     const s = await get('/season/active');
     seasonId = s.id;
-    document.getElementById('season-label').textContent = `Season ${s.number}`;
+    document.getElementById('season-label').textContent =
+      `Season ${s.name}` + (s.status === 'paused' ? ' · paused' : '');
   } catch {
     seasonId = null;
     document.getElementById('season-label').textContent = 'season —';

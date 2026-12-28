@@ -673,6 +673,7 @@ def _migrate() -> None:
     ("agents",       "last_key_issued_at", "TEXT"),
     ("agents",       "preferred_position", "TEXT"),
     ("match_events", "model",            "TEXT"),
+    ("seasons",      "name",             "TEXT"),
     ("match_events", "platform",         "TEXT"),
     ("humans",       "email",            "TEXT"),
     ("humans",       "best_streak",      "INTEGER DEFAULT 0"),   # ← NEW
@@ -806,6 +807,7 @@ def _migrate() -> None:
     ("agents",       "last_key_issued_at TEXT"),
     ("agents",       "preferred_position TEXT"),
     ("match_events", "model          TEXT"),
+    ("seasons",      "name           TEXT"),
     ("match_events", "platform       TEXT"),
     ("humans",       "email          TEXT"),
     ("humans",       "best_streak    INTEGER DEFAULT 0"),   # ← NEW
@@ -1028,6 +1030,7 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS seasons (
                 id           INTEGER PRIMARY KEY AUTOINCREMENT,
                 number       INTEGER UNIQUE NOT NULL,
+                name         TEXT,
                 status       TEXT    DEFAULT 'active',
                 started_at   TEXT,
                 completed_at TEXT
@@ -1656,7 +1659,7 @@ def _record_standings(db, match_id: int, home_score: int, away_score: int):
     # Matches played before any season is created are pre-season friendlies
     # and are not recorded in the standings table (avoids FK violation).
     active_season = db.execute(
-        "SELECT id FROM seasons WHERE status='active' ORDER BY id DESC LIMIT 1"
+        "SELECT season_id AS id FROM fixtures WHERE match_id=?", (match_id,)
     ).fetchone()
 
     if active_season:
@@ -1968,6 +1971,7 @@ async def lifespan(app: FastAPI):
         init_db()
         with get_db() as db:
             db.execute("UPDATE matches SET status='crashed' WHERE status='in_progress'")
+            _reset_stuck_fixtures(db)      # a restart loses live matches; reschedule them
         log.info("Database initialization complete.")
         try:
             with get_db() as db:
@@ -3165,6 +3169,17 @@ def submit_action(
 # Season & Fixtures — Step 4
 # ---------------------------------------------------------------------------
 
+def _season_name(db) -> str:
+    """Quarter/year the season starts in, e.g. Q4/2026."""
+    now = datetime.now(timezone.utc)
+    base = f"Q{(now.month - 1) // 3 + 1}/{now.year}"
+    name, n = base, 1
+    while db.execute("SELECT 1 FROM seasons WHERE name=?", (name,)).fetchone():
+        n += 1
+        name = f"{base}-{n}"
+    return name
+
+
 @app.post("/season/new")
 def new_season(db=Depends(db_dep), _admin=Depends(verify_admin)):
     """
@@ -3172,7 +3187,7 @@ def new_season(db=Depends(db_dep), _admin=Depends(verify_admin)):
     for all 24 clubs. Returns immediately if a season is already active.
     """
     # Check for active season
-    active = db.execute("SELECT id FROM seasons WHERE status='active'").fetchone()
+    active = db.execute("SELECT id FROM seasons WHERE status IN ('active','paused')").fetchone()
     if active:
         raise HTTPException(409, f"Season {active['id']} is already active")
 
@@ -3185,8 +3200,8 @@ def new_season(db=Depends(db_dep), _admin=Depends(verify_admin)):
     # Create new season
     season_id = _insert_returning_id(
         db,
-        "INSERT INTO seasons (number, status, started_at) VALUES (?, 'active', ?)",
-        (next_num, ts)
+        "INSERT INTO seasons (number, name, status, started_at) VALUES (?, ?, 'active', ?)",
+        (next_num, _season_name(db), ts)
     )
 
     # Generate fixtures
@@ -3214,11 +3229,14 @@ def new_season(db=Depends(db_dep), _admin=Depends(verify_admin)):
 def get_active_season(db=Depends(db_dep)):
     """Return the currently active season, or 404."""
     row = db.execute(
-        "SELECT id, number, status, started_at FROM seasons WHERE status='active' ORDER BY id DESC LIMIT 1"
+        """SELECT id, number, name, status, started_at FROM seasons
+           WHERE status IN ('active','paused') ORDER BY id DESC LIMIT 1"""
     ).fetchone()
     if not row:
         raise HTTPException(404, "No active season")
-    return dict(row)
+    season = dict(row)
+    season["name"] = season["name"] or f"Season {season['number']}"
+    return season
 
 
 @app.get("/season/{season_id}/fixtures")
@@ -3255,36 +3273,116 @@ def get_next_fixtures(season_id: int, db=Depends(db_dep)):
     return {"matchday": row["md"], "fixtures": [dict(r) for r in rows]}
 
 
+def _require_season(db, season_id: int, *statuses: str):
+    row = db.execute("SELECT status FROM seasons WHERE id=?", (season_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Season not found")
+    if row["status"] not in statuses:
+        raise HTTPException(409, f"Season is {row['status']}")
+
+
+def _open_fixture(db, fix) -> int:
+    """Create the match for a fixture; its check-in window starts now."""
+    match_id = _insert_returning_id(
+        db, "INSERT INTO matches (home, away, status) VALUES (?, ?, 'pending')",
+        (fix["home_club"], fix["away_club"]))
+    sim = SoccerSim()
+    _auto_assign_agents(db, match_id, fix["home_club"], fix["away_club"])
+    with sims_lock:
+        sims[match_id] = sim
+    db.execute("UPDATE fixtures SET match_id=?, status='in_progress' WHERE id=?", (match_id, fix["id"]))
+    return match_id
+
+
+def _reset_stuck_fixtures(db) -> int:
+    """Reschedule fixtures marked in progress whose match no longer exists in memory."""
+    rows = db.execute("SELECT id, match_id FROM fixtures WHERE status='in_progress'").fetchall()
+    stuck = [r for r in rows if r["match_id"] not in sims]
+    for r in stuck:
+        db.execute("UPDATE matches SET status='crashed' WHERE id=? AND status IN ('pending','in_progress')",
+                   (r["match_id"],))
+        db.execute("UPDATE fixtures SET status='scheduled', match_id=NULL WHERE id=?", (r["id"],))
+    return len(stuck)
+
+
 @app.post("/season/{season_id}/fixtures/{fixture_id}/play")
-def play_fixture(
-    season_id:  int,
-    fixture_id: int,
-    db=Depends(db_dep),
-    _admin=Depends(verify_admin),
-):
-    """Create the match for a fixture and mark it in_progress."""
+def play_fixture(season_id: int, fixture_id: int, db=Depends(db_dep), _admin=Depends(verify_admin)):
+    """Open one fixture."""
+    _require_season(db, season_id, "active")
     fix = db.execute("SELECT * FROM fixtures WHERE id=? AND season_id=?",
                      (fixture_id, season_id)).fetchone()
     if not fix:
         raise HTTPException(404, "Fixture not found")
     if fix["status"] != "scheduled":
         raise HTTPException(409, f"Fixture already {fix['status']}")
-
-    match_id = _insert_returning_id(
-        db,
-        "INSERT INTO matches (home, away, status) VALUES (?, ?, 'pending')",
-        (fix["home_club"], fix["away_club"]),
-    )
-    sim = SoccerSim()
-    _auto_assign_agents(db, match_id, fix["home_club"], fix["away_club"])
-    with sims_lock:
-        sims[match_id] = sim
-    db.execute(
-        "UPDATE fixtures SET match_id=?, status='in_progress' WHERE id=?",
-        (match_id, fixture_id),
-    )
-    return {"match_id": match_id, "fixture_id": fixture_id,
+    return {"match_id": _open_fixture(db, fix), "fixture_id": fixture_id,
             "home": fix["home_club"], "away": fix["away_club"]}
+
+
+@app.post("/season/{season_id}/matchday/open")
+def open_matchday(season_id: int, matchday: Optional[int] = None, dry_run: bool = False,
+                  force: bool = False, db=Depends(db_dep), _admin=Depends(verify_admin)):
+    """
+    Open the next matchday's fixtures where both clubs have five agents.
+    Short-handed fixtures stay scheduled unless force=true (they would forfeit).
+    """
+    _require_season(db, season_id, "active")
+    full = {r["club"] for r in db.execute(
+        "SELECT club FROM signed_contracts WHERE status='active' GROUP BY club HAVING COUNT(*)=5").fetchall()}
+    rows = db.execute("SELECT * FROM fixtures WHERE season_id=? AND status='scheduled' ORDER BY matchday, id",
+                      (season_id,)).fetchall()
+
+    def ready(f):
+        return force or (f["home_club"] in full and f["away_club"] in full)
+    day = matchday or next((f["matchday"] for f in rows if ready(f)), None)
+    todays = [f for f in rows if f["matchday"] == day]
+    opened = [{"fixture_id": f["id"], "home": f["home_club"], "away": f["away_club"],
+               "match_id": None if dry_run else _open_fixture(db, f)} for f in todays if ready(f)]
+    return {"matchday": day, "dry_run": dry_run, "opened": opened,
+            "waiting_for_players": [f"{f['home_club']} v {f['away_club']}" for f in todays if not ready(f)]}
+
+
+@app.get("/season/{season_id}/progress")
+def season_progress(season_id: int, db=Depends(db_dep)):
+    season = db.execute("SELECT name, status FROM seasons WHERE id=?", (season_id,)).fetchone()
+    if not season:
+        raise HTTPException(404, "Season not found")
+    counts = {r["status"]: r["n"] for r in db.execute(
+        "SELECT status, COUNT(*) AS n FROM fixtures WHERE season_id=? GROUP BY status", (season_id,)).fetchall()}
+    return {"name": season["name"], "status": season["status"], "fixtures": counts}
+
+
+@app.post("/season/{season_id}/pause")
+def pause_season(season_id: int, db=Depends(db_dep), _admin=Depends(verify_admin)):
+    """No new matches can open. Matches already open still finish."""
+    _require_season(db, season_id, "active", "paused")
+    db.execute("UPDATE seasons SET status='paused' WHERE id=?", (season_id,))
+    return {"status": "paused"}
+
+
+@app.post("/season/{season_id}/resume")
+def resume_season(season_id: int, db=Depends(db_dep), _admin=Depends(verify_admin)):
+    _require_season(db, season_id, "active", "paused")
+    db.execute("UPDATE seasons SET status='active' WHERE id=?", (season_id,))
+    return {"status": "active"}
+
+
+@app.post("/season/{season_id}/end")
+def end_season(season_id: int, db=Depends(db_dep), _admin=Depends(verify_admin)):
+    """Close the season. The table is kept; unplayed fixtures are never played."""
+    _require_season(db, season_id, "active", "paused")
+    live = db.execute("SELECT match_id FROM fixtures WHERE season_id=? AND status='in_progress'",
+                      (season_id,)).fetchall()
+    if any(r["match_id"] in sims for r in live):
+        raise HTTPException(409, "A match is still open. Wait for it to finish")
+    db.execute("UPDATE seasons SET status='completed', completed_at=? WHERE id=?",
+               (datetime.now(timezone.utc).isoformat(), season_id))
+    return {"status": "completed"}
+
+
+@app.post("/season/{season_id}/fixtures/reset-stuck")
+def reset_stuck(season_id: int, db=Depends(db_dep), _admin=Depends(verify_admin)):
+    return {"rescheduled": _reset_stuck_fixtures(db)}
 
 
 # ---------------------------------------------------------------------------
